@@ -1,10 +1,11 @@
 """MILLER · Administrador central de comandos. EL CEREBRO DECIDE. COMANDOS DELEGA. LOS MÓDULOS EJECUTAN."""
 import os
+import random
 import re
 import time
 from pathlib import Path
 from utilidades import seguridad
-from utilidades import acceso, cuota
+from utilidades import explorador_archivos as ex
 from utilidades import navegacion
 from utilidades.calculadora import calcular
 from utilidades import bateria as _bateria, ventanas as _ventanas
@@ -20,9 +21,11 @@ except Exception as _error_alarmas:
     print(f"[COMANDOS] Alarmas no disponibles: {_error_alarmas}")
 import configuracion
 from configuracion import RUTA_AUDIOS
-from utilidades.sistema import Sistema
+from utilidades.sistema import Sistema, abrir_con_su_programa
+from utilidades.texto import limpio, sin_tildes
 from audio.reproductor import Reproductor
 from utilidades.rutina import RutinaMatutina
+from cerebro.locales import LocalesComandos
 try:
     from utilidades.consulta_internet import ConsultorInternet
 except Exception as _error_internet:
@@ -44,8 +47,10 @@ except Exception as _error_supervisor:  # MILLER sigue funcionando sin superviso
     SupervisorBiblioteca = ConfigSupervisor = None
     print(f"[COMANDOS] Supervisor de biblioteca no disponible: {_error_supervisor}")
 
-class Comandos:
+class Comandos(LocalesComandos):
     """Coordina las acciones de MILLER sin duplicar lógica."""
+    favorita_de_miller = None       # lo pone el cerebro: devuelve el nombre de la canción que MILLER prefiere (yo)
+    opinion_tras_gusto = None       # lo pone el cerebro: fn(ruta, ±1) -> lo que opina MILLER («A mí también me gusta.»)
     ALIAS = {
         **dict.fromkeys((
             "RUTINA", "RUTINA_MANANA", "RUTINA_MAÑANA",
@@ -178,13 +183,6 @@ class Comandos:
         "canva": "https://www.canva.com",
         "figma": "https://www.figma.com",
     }
-    APLICACIONES = {
-        "calculadora": "calculadora",
-        "bloc de notas": "bloc de notas",
-        "bloc": "bloc",
-        "explorador de archivos": "explorador de archivos",
-        "explorador": "explorador",
-    }
     PATRONES_CARPETA_CREAR = (
         r"crea una carpeta llamada (.+)", r"crear una carpeta llamada (.+)",
         r"crea carpeta llamada (.+)", r"crear carpeta llamada (.+)",
@@ -219,10 +217,6 @@ class Comandos:
         r"ponme la canción (.+)", r"ponme una canción (.+)",
         r"ponme música de (.+)", r"ponme (.+)", r"pon música (.+)",
         r"quiero oír (.+)", r"quiero oír la canción (.+)",
-    )
-    PATRONES_QUITAR_COLA = (
-        r"(?:quita|quitar|quitame|elimina|eliminar|borra|borrar|saca|sacar)\s+(?:la\s+|el\s+)?(?:cancion\s+|audio\s+|pista\s+)?(.+?)\s+(?:de|en)\s+(?:la\s+)?(?:cola|lista(?:\s+de\s+reproduccion)?)",
-        r"(?:quita|quitar|quitame|elimina|eliminar|borra|borrar|saca|sacar)\s+(?:de|en)\s+(?:la\s+)?(?:cola|lista(?:\s+de\s+reproduccion)?)\s+(.+)",
     )
     NUMEROS = {
         "cero": 0, "uno": 1, "una": 1, "dos": 2, "tres": 3,
@@ -285,27 +279,15 @@ class Comandos:
                 print(f"[COMANDOS] No se pudieron iniciar las alarmas: {error}")
                 self.alarmas = None
         self._iniciar_supervisor()
+        self.prevision = None
         try:
-            from utilidades import acceso
-            acceso.al_cambiar_modo(self._supervisor_segun_modo)
+            from utilidades.prevision import Prevision
+            self.prevision = Prevision(self.reproductor, self.supervisor)
         except Exception as error:
-            print(f"[COMANDOS] No se pudo seguir el modo de acceso: {error}")
-    def _supervisor_segun_modo(self, modo):
-        """El supervisor de la biblioteca es PRO: con llave PRO trabaja; en FREE y NIÑOS se detiene."""
-        if modo == "pro":
-            if getattr(self, "supervisor", None) is None:
-                self._iniciar_supervisor()
-        else:
-            self._detener_supervisor()
+            print(f"[COMANDOS] Previsión no disponible: {error}")
     def _iniciar_supervisor(self):
-        """Arranca el supervisor en segundo plano (solo en modo PRO). Si falla, MILLER sigue igual."""
+        """Arranca el supervisor en segundo plano. Si falla, MILLER sigue igual."""
         if SupervisorBiblioteca is None or not getattr(configuracion, "SUPERVISOR_ACTIVO", True):
-            return
-        try:
-            from utilidades import acceso
-            if acceso.modo() != "pro":
-                return
-        except Exception:
             return
         try:
             config = ConfigSupervisor(
@@ -314,17 +296,300 @@ class Comandos:
                 verificacion_profunda=bool(getattr(configuracion, "SUPERVISOR_VERIFICACION_PROFUNDA", True)),
                 reparacion_automatica=bool(getattr(configuracion, "SUPERVISOR_REPARACION_AUTOMATICA", True)),
                 ruta_ffmpeg=getattr(configuracion, "SUPERVISOR_FFMPEG", None),
+                recuperar_danados=bool(getattr(configuracion, "SUPERVISOR_RECUPERAR_DANADOS", True)),
+                estandarizar_nombres=bool(getattr(configuracion, "SUPERVISOR_NOMBRES_ESTANDAR", False)),
                 eliminacion_automatica=bool(getattr(configuracion, "SUPERVISOR_ELIMINACION_AUTOMATICA", False)),
             )
             plan = getattr(configuracion, "SUPERVISOR_PLAN_ELIMINACION", None)
             if isinstance(plan, dict):
                 config.plan_eliminacion.update(plan)
             supervisor = SupervisorBiblioteca(self.reproductor, config=config)
+            supervisor.al_renombrar = self._cancion_renombrada
             if supervisor.iniciar():
                 self.supervisor = supervisor
         except Exception as error:
             print(f"[COMANDOS] No se pudo iniciar el supervisor de biblioteca: {error}")
             self.supervisor = None
+    def _cancion_renombrada(self, vieja, nueva):
+        """Lo aprendido de una canción (cuántas veces la pidió u oyó) sigue a su nombre nuevo."""
+        musica = self.memoria._aprendizaje().get("musica", {}) if getattr(self, "memoria", None) is not None else {}
+        for tabla in musica.values():
+            if isinstance(tabla, dict):
+                for forma, otra in ((vieja, nueva), (Path(vieja).stem, Path(nueva).stem)):
+                    if isinstance(tabla.get(forma), int):
+                        tabla[otra] = tabla.pop(forma) + int(tabla.get(otra) or 0)
+    def activar_supervisor(self):
+        """El robot de la ventana: lo enciende si estaba parado o en pausa y le pide una revisión ahora."""
+        if self.supervisor is None or not self.supervisor.esta_activo():
+            self._iniciar_supervisor()
+            if self.supervisor is None:
+                return "Negativo. El supervisor no pudo arrancar. Puede que haya otro MILLER abierto."
+            return "Supervisor encendido. Reviso la biblioteca, señor."
+        if self.supervisor.ocupado():
+            return f"Ya estoy en ello, señor: {self.supervisor.ocupado()}."
+        pausado = self.supervisor.esta_pausado()
+        self.supervisor.reanudar()
+        self.supervisor.escanear_ahora()
+        return "Supervisor encendido. Reviso la biblioteca, señor." if pausado else "Reviso la biblioteca, señor."
+    ACCIONES_SUPERVISOR = {"convertido": ("convertida a MP3", "convertidas a MP3"), "extension_corregida": ("extensión corregida", "extensiones corregidas"),
+                           "recuperada": ("dañada y salvada", "dañadas y salvadas"), "rescatada": ("devuelta a la biblioteca", "devueltas a la biblioteca"),
+                           "renombrada": ("nombre ordenado", "nombres ordenados"), "cuarentena": ("apartada", "apartadas"),
+                           "papelera": ("revisado en su papelera", "revisados en su papelera"), "eliminado": ("borrada", "borradas")}
+    def resumen_supervisor(self, acciones):
+        """Lo que acaba de hacer, en una frase; «» si no hizo nada."""
+        cuenta = {}
+        for a in acciones or ():
+            cuenta[a.get("accion")] = cuenta.get(a.get("accion"), 0) + 1
+        partes = [self._n(n, *self.ACCIONES_SUPERVISOR[k]) for k, n in cuenta.items() if k in self.ACCIONES_SUPERVISOR]
+        return ", ".join(partes)
+    def cuidar_papelera(self):
+        """Avisa al supervisor de que hay algo nuevo en la papelera: lo revisa en su próxima vuelta, en unos segundos."""
+        if self.supervisor is not None:
+            self.supervisor.escanear_ahora()
+    # ------------------------------------------------------------ me gusta
+    _RE_GUSTO = re.compile(r"^(miller|a mi|ya|si|la verdad|pues|es que|oye)\b|\b(no|ya|me (gusta|gustan|encanta|gusto)|odio|quita(le)?|pon(le)?|dale|marca|el|un|"
+                           r"mucho|muchisimo|nada|tanto|para nada|esta|esa|este|ese|la|cancion|tema|musica|rola|que (suena|esta sonando)|llamad[ao]|de verdad)\b")
+    def marcar_gusto(self, valor, texto="", ruta=None):
+        """Usted dice si le gusta una canción: la que suena, o la que nombre. Cambia cuánto la pone MILLER y lo que él siente por ella."""
+        rep = self.reproductor
+        if rep is None:
+            return "Reproductor fuera de línea."
+        if ruta is None:
+            consulta = self._normalizar_biblioteca(texto)
+            while consulta != (menos := re.sub(r"\s+", " ", self._RE_GUSTO.sub(" ", consulta)).strip()):
+                consulta = menos
+            ruta = rep.buscar_cancion(consulta) if len(consulta) >= 3 else None
+            if ruta is None and len(consulta) >= 3:
+                return f"'{consulta}' no está en la biblioteca."
+            ruta = ruta or (rep.cancion_actual if rep.reproduciendo else None)
+            if ruta is None:
+                return "Ahora no suena nada, señor. Dígame el nombre: me gusta la canción, y cuál."
+        nombre, antes = self._sin_extension(Path(ruta).name), rep.gusto_de(ruta)
+        if valor == antes:
+            return f"Ya lo tenía anotado, señor: {nombre} {'le gusta' if valor > 0 else 'no le gusta'}."
+        if not rep.fijar_gusto(ruta, valor):
+            return f"Negativo. No pude anotar {nombre}."
+        mio = ""
+        if valor and callable(self.opinion_tras_gusto):          # y MILLER dice lo suyo (su gusto es propio)
+            try:
+                mio = self.opinion_tras_gusto(ruta, valor) or ""
+            except Exception as error:
+                print(f"[GUSTO] {error}")
+        if valor > 0:
+            return f"Anotado, señor: {nombre} le gusta. La pondré más.{mio}"
+        if valor < 0:
+            return f"Anotado, señor: {nombre} no le gusta. La pondré mucho menos.{mio} Para pasarla ahora diga: siguiente canción."
+        return f"Quité la marca de {nombre}."
+    def listar_favoritas(self):
+        gustan = self.reproductor.canciones_que_gustan() if self.reproductor is not None else []
+        if not gustan:
+            return "Aún no me ha dicho qué canciones le gustan. Cuando suene una, diga: me gusta esta canción."
+        return f"{self._n(len(gustan), 'canción le gusta', 'canciones le gustan')}: {self._enumerar([p.name for p in gustan])}."
+    def poner_favoritas(self):
+        gustan = self.reproductor.canciones_que_gustan() if self.reproductor is not None else []
+        if not gustan:
+            return self.listar_favoritas()
+        random.shuffle(gustan)
+        if not self.reproductor.reproducir(gustan[0].name):
+            return f"Negativo. No pude reproducir {self._sin_extension(gustan[0].name)}."
+        en_cola = {str(p) for p in self.reproductor.cola}
+        for p in gustan[1:]:
+            if str(p) not in en_cola:
+                self.reproductor.agregar_archivo_a_cola(p)
+        return f"Afirmativo. Van las que le gustan, empezando por {self._sin_extension(gustan[0].name)}."
+    def _nombre_de_miller(self):
+        """La canción que MILLER prefiere, según su propio gusto. None si aún no hay biblioteca."""
+        if self.favorita_de_miller is None:
+            return None
+        try:
+            return self.favorita_de_miller()
+        except Exception as error:
+            print(f"[COMANDOS] No pude elegir la canción favorita de MILLER: {error}")
+            return None
+
+    def favorita_de_miller_texto(self):
+        nombre = self._nombre_de_miller()
+        if not nombre:
+            return "Aún no tengo canciones para elegir, señor. Ponga música en la biblioteca."
+        return f"Mi canción favorita es {self._sin_extension(nombre)}, señor."
+
+    def poner_favorita_de_miller(self):
+        nombre = self._nombre_de_miller()
+        if not nombre:
+            return "Aún no tengo canciones para elegir, señor. Ponga música en la biblioteca."
+        if self.reproductor is None or not self.reproductor.reproducir(nombre):
+            return f"Negativo. No pude reproducir {self._sin_extension(nombre)}."
+        return f"Afirmativo. Pongo mi canción favorita: {self._sin_extension(nombre)}."
+
+    def por_que_cancion(self):
+        """«¿Por qué pusiste esta?»: las dos razones que más pesaron al elegirla (o que la pidió usted)."""
+        rep = self.reproductor
+        if rep is None:
+            return "Negativo. El reproductor no está disponible, señor."
+        motivo = rep.motivo_actual() if callable(getattr(rep, "motivo_actual", None)) else None
+        return motivo or "Ahora no suena nada, señor."
+
+    def saltos_musica(self):
+        """«¿Qué canciones salto?»: cómo ha saltado las canciones esta semana y qué ha aprendido de ello."""
+        rep = self.reproductor
+        if rep is None:
+            return "Negativo. El reproductor no está disponible, señor."
+        r = rep.resumen_saltos(7) if callable(getattr(rep, "resumen_saltos", None)) else None
+        if not r:
+            return "Aún no he oído suficiente música con usted para saberlo, señor."
+        partes = [f"Esta semana escuchó {r['terminadas']} enteras y saltó {r['inicio']} al principio, "
+                  f"{r['medias']} a medias y {r['final']} casi al final"]
+        if r["cansancio"]:
+            partes[-1] += f"; {r['cansancio']} por cansancio, de las que le gustan"
+        partes[-1] += "."
+        if r["mas_saltada"]:
+            partes.append(f"La que más salta al principio es «{r['mas_saltada']}».")
+        if r["apartadas"]:
+            partes.append(f"No pongo por mi cuenta {len(r['apartadas'])}: siempre las salta al empezar.")
+        if r["descansando"]:
+            partes.append(f"Dejo descansar {len(r['descansando'])} de las que le gustan, para que no se canse.")
+        return " ".join(partes)
+
+    # ------------------------------------------------------------ predicción de saltos
+    def lista_segura(self, texto=""):
+        """«Arma una lista que no vaya a saltar»: las canciones que casi nunca saltaría ahora, a la cola (y suena la
+        primera si no suena nada). Las que le gustan entran también; no se quita nada de la biblioteca."""
+        rep = self.reproductor
+        if rep is None or not callable(getattr(rep, "lista_segura", None)):
+            return "Negativo. El reproductor no está disponible, señor."
+        m = re.search(r"\b(\d{1,2})\b", str(texto or ""))
+        lista = rep.lista_segura(int(m.group(1)) if m else 10)
+        if not lista:
+            return "Aún no tengo canciones para armar la lista, señor."
+        sonando = rep.esta_reproduciendo()
+        archivos = [p for p, _ in lista]
+        if not sonando and not rep.reproducir(archivos[0].name):
+            return f"Negativo. No pude reproducir {self._sin_extension(archivos[0].name)}."
+        if not sonando:                                  # «¿por qué pusiste esta?» sabe que vino de la lista
+            rep.motivo = {"cancion": rep._clave_archivo(archivos[0]),
+                          "razones": ["es de las que menos calculo que saltará ahora (pidió la lista)"]}
+        for p in archivos[0 if sonando else 1:]:
+            rep.agregar_archivo_a_cola(p)
+        media = round(100 * sum(prob for _, prob in lista) / len(lista))
+        modelo = getattr(rep, "memoria_musical", {}).get("modelo_salto") or {}
+        if media <= 35 and int(modelo.get("pasos", 0) or 0) >= 10:
+            nota = f"de las que a esta hora casi no salta (calculo un {media} % de saltos de media)"
+        else:                                            # aún sabe poco: no promete lo que no sabe
+            nota = (f"de las que menos calculo que saltará ahora, un {media} % de media; aún estoy aprendiendo "
+                    "de sus saltos")
+        if sonando:
+            primeras = ", ".join(self._sin_extension(p.name) for p in archivos[:3])
+            return f"Afirmativo. Añadí {len(lista)} a la cola, {nota}: {primeras}."
+        if len(archivos) == 1:
+            return f"Afirmativo. Pongo {self._sin_extension(archivos[0].name)}, {nota}."
+        return (f"Afirmativo. Pongo {self._sin_extension(archivos[0].name)} y dejo {len(archivos) - 1} más en la cola, "
+                f"{nota}.")
+
+    def prediccion_salto(self):
+        """«¿Voy a saltar esta canción?»: la probabilidad de que salte lo que suena y por qué lo cree."""
+        rep = self.reproductor
+        if rep is None or not callable(getattr(rep, "prediccion_actual", None)):
+            return "Negativo. El reproductor no está disponible, señor."
+        r = rep.prediccion_actual()
+        if not r:
+            return "Ahora no suena nada, señor."
+        p = round(100 * r["probabilidad"])
+        veredicto = "creo que la saltará" if p >= 60 else "creo que la oirá entera" if p <= 35 else "no lo tengo claro"
+        frase = f"Calculo un {p} % de que salte «{r['nombre']}», señor: {veredicto}"
+        if r["razones"]:
+            frase += " porque " + " y ".join(r["razones"])
+        frase += "."
+        if r["acierto"]:
+            frase += f" Acierto el {r['acierto'][0]} % de las veces."
+        elif r["pasos"] < 10:
+            frase += " Aún estoy aprendiendo de sus saltos."
+        return frase
+
+    # ------------------------------------------------------------ previsión del equipo y de la biblioteca
+    def modo_llamada(self):
+        """«Miller, hablemos» / «activa el modo llamada»: mientras dure, sus órdenes valen sin decir «Miller». Se cuelga
+        con «fin de la llamada», o sola tras un rato sin órdenes (CONVERSACION_FIN_INACTIVIDAD)."""
+        from voz import conversacion
+        c = conversacion.actual()
+        if not getattr(c, "microfono", False):
+            return "Negativo. El modo llamada necesita el micrófono, señor, y ahora no lo estoy escuchando."
+        if c.en_llamada():
+            c.interaccion()
+            return "Ya estamos en llamada, señor. Le escucho sin que diga mi nombre."
+        c.iniciar_llamada()
+        return "Modo llamada activado, señor. Para terminar diga «fin de la llamada»."
+
+    def fin_llamada(self):
+        from voz import conversacion
+        if conversacion.actual().terminar_llamada():
+            return "Llamada finalizada, señor."
+        return "No estábamos en llamada, señor."
+
+    def prevision_equipo(self, texto=""):
+        """«¿Cuándo se llena el disco?», «¿cómo está la batería de salud?», «¿hay audios en riesgo?» o la previsión entera."""
+        if getattr(self, "prevision", None) is None:
+            return "Negativo. La previsión no está disponible, señor."
+        t = str(texto or "")
+        foco = ("bateria" if re.search(r"\bbater", t) else
+                "audios" if re.search(r"\b(audios?|archivos?|canciones?)\b.*\b(riesgo|danad|fall|corrupt|rot)", t)
+                or re.search(r"\b(riesgo|danad|corrupt)", t) else
+                "biblioteca" if re.search(r"\bbibliotec|\bcuota\b", t) else
+                "disco" if re.search(r"\bdisco\b|\bespacio\b|\bse llena", t) else None)
+        try:
+            self.prevision.muestrear()
+            return self.prevision.resumen(foco)
+        except Exception as error:
+            print(f"[COMANDOS] Previsión: {error}")
+            return "Negativo. No pude calcular la previsión, señor."
+
+    def favorita_del_usuario(self):
+        rep = self.reproductor
+        if rep is None:
+            return "Negativo. El reproductor no está disponible, señor."
+        marcadas = rep.canciones_que_gustan()
+        if marcadas:
+            mejor = sorted(marcadas, key=lambda p: (-self._numero_ficha(rep, p, "puntuacion"), p.name.lower()))[0]
+            return f"Su canción favorita es {self._sin_extension(mejor.name)}, señor. La marcó con me gusta."
+        sonadas = sorted(rep.obtener_canciones(), key=lambda p: (-self._numero_ficha(rep, p, "reproducciones"), p.name.lower()))
+        if sonadas and self._numero_ficha(rep, sonadas[0], "reproducciones") > 0:
+            return ("Aún no me ha dicho cuál le gusta más, señor. La que más ha sonado es "
+                    f"{self._sin_extension(sonadas[0].name)}.")
+        return "Aún no sé cuál es su canción favorita, señor. Cuando suene una, diga: me gusta esta canción."
+
+    @staticmethod
+    def _numero_ficha(rep, archivo, campo):
+        try:
+            return float(rep.registro_de(archivo).get(campo) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def ordenar_nombres(self):
+        aviso = self._sin_supervisor()
+        if aviso:
+            return aviso
+        self.supervisor.reanudar()
+        self.supervisor.pedir_nombres()
+        return "Afirmativo. Ordeno los nombres como Artista, guion, Canción. La que esté sonando la dejo para después."
+    def deshacer_nombres(self):
+        aviso = self._sin_supervisor()
+        if aviso:
+            return aviso
+        n = self.supervisor.deshacer_nombres()
+        return (f"Afirmativo. {self._n(n, 'canción recuperó', 'canciones recuperaron')} su nombre de antes, y ya no se lo cambio."
+                if n else "No hay nombres que deshacer, señor.")
+    def rescatar_canciones(self):
+        """Devuelve a la biblioteca, en MP3, las canciones que solo quedan en la cuarentena."""
+        aviso = self._sin_supervisor()
+        if aviso:
+            return aviso
+        self.supervisor.reanudar()
+        n = self.supervisor.rescatar_unicas()
+        if n == 0:
+            return "No hace falta: todas las canciones de la cuarentena siguen en la biblioteca."
+        if n < 0:
+            return "Negativo. Hace falta FFmpeg para convertirlas."
+        return (f"Afirmativo. Rescato {self._n(n, 'canción', 'canciones')} de la cuarentena y las paso a MP3. "
+                "Irán apareciendo en la biblioteca.")
     def _detener_supervisor(self):
         supervisor, self.supervisor = getattr(self, "supervisor", None), None
         if supervisor is None:
@@ -339,10 +604,7 @@ class Comandos:
                          "adulterados": "adulterados"}
     @staticmethod
     def _normalizar_biblioteca(texto):
-        import unicodedata
-        texto = unicodedata.normalize("NFD", str(texto or "").lower())
-        texto = "".join(c for c in texto if unicodedata.category(c) != "Mn")
-        return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9ñ ]+", " ", texto)).strip()
+        return limpio(texto)
     @staticmethod
     def _n(cantidad, singular, plural):
         return f"{cantidad} {singular if cantidad == 1 else plural}"
@@ -551,6 +813,10 @@ class Comandos:
         plan = self.supervisor.plan_eliminacion()
         if not plan:
             return "Cuarentena vacía. Nada programado."
+        if not self.supervisor.cfg.eliminacion_automatica:
+            listos = len(self.supervisor.vencidos())
+            texto = f"{self._n(len(plan), 'archivo apartado', 'archivos apartados')}. No borro ninguno sin su permiso."
+            return texto + (f" {self._n(listos, 'ya cumplió', 'ya cumplieron')} su plazo: confírmelo en la papelera de la ventana." if listos else "")
         programados = [p for p in plan if p["dias_restantes"] is not None]
         nunca = len(plan) - len(programados)
         if not programados:
@@ -567,23 +833,24 @@ class Comandos:
         aviso = self._sin_supervisor()
         if aviso:
             return aviso
-        entradas = self.supervisor.listar_cuarentena()
-        t = self._normalizar_biblioteca(texto)
-        cats = None
-        if re.search(r"danad|defectuos|corrupt|rot[oa]s?\b", t):
-            cats = {"danados"}
+        entradas, t = self.supervisor.apartados(), self._normalizar_biblioteca(texto)
+        if re.search(r"riesgo|unica|sin copia", t):
+            secciones = {"riesgo"}
+        elif re.search(r"danad|defectuos|corrupt|rot[oa]s?\b|adulterad|originales|reparad|no compatib", t):
+            secciones = {"danados"}
         elif re.search(r"duplicad|repetid|copias", t):
-            cats = {"duplicados"}
-        elif re.search(r"adulterad|originales|reparad", t):
-            cats = {"adulterados"}
-        elif "papelera" in t:
-            cats = {"papelera"}
-        if cats:
-            entradas = [e for e in entradas if e.get("categoria") in cats]
-        if not entradas:
-            return "Sin archivos de ese tipo en cuarentena."
-        self._limpieza_por_confirmar = ({"tipo": "vaciar", "categorias": cats}, time.monotonic())
-        return (f"Eliminación definitiva de {self._n(len(entradas), 'archivo', 'archivos')}. "
+            secciones = {"duplicados"}
+        elif re.search(r"borrad|mande", t):
+            secciones = {"borrados"}
+        else:                                          # «la papelera» a secas: todo menos RIESGO, que se nombra aparte
+            secciones = set(ex.SECCIONES_VACIADO_GENERAL)
+        elegidas = [e for e in entradas if e.get("seccion") in secciones]
+        if not elegidas:
+            return "Nada que vaciar en esa sección, señor." if secciones != set(ex.SECCIONES_VACIADO_GENERAL) else "Nada que vaciar fuera de RIESGO, señor."
+        riesgo = 0 if "riesgo" in secciones else sum(1 for e in entradas if e.get("seccion") == "riesgo")
+        self._limpieza_por_confirmar = ({"tipo": "vaciar", "ids": [e["id"] for e in elegidas]}, time.monotonic())
+        aviso_riesgo = f" RIESGO ({riesgo}) no se toca: dígame «vacía el riesgo»." if riesgo else ""
+        return (f"Eliminación definitiva de {self._n(len(elegidas), 'archivo', 'archivos')}.{aviso_riesgo} "
                 "Irreversible. ¿Confirma, señor?")
 
     _RE_LIMPIAR_BORRAR = re.compile(
@@ -691,6 +958,7 @@ class Comandos:
             pass
         if not entrada:
             return f"Negativo. {nombre} está en uso. Reintente en unos segundos."
+        self.cuidar_papelera()
         dias = (getattr(configuracion, "SUPERVISOR_PLAN_ELIMINACION", {}) or {}).get("papelera")
         plazo = (f" Recuperable durante {dias} días." if dias and self.supervisor is not None
                  and getattr(configuracion, "SUPERVISOR_ELIMINACION_AUTOMATICA", False) else " Recuperable.")
@@ -772,14 +1040,20 @@ class Comandos:
             return self.alarmas.cancelar(texto)
         return self.alarmas.crear(texto)
 
+    # Cómo se dice cada sección de la papelera: (singular, plural). Las mismas cuatro que la ventana PAPELERA.
+    NOMBRES_SECCION_PAPELERA = {"borrados": ("borrado", "borrados"), "duplicados": ("duplicado", "duplicados"),
+                                "danados": ("dañado", "dañados"), "riesgo": ("en riesgo", "en riesgo")}
     def listar_papelera(self):
         aviso = self._sin_supervisor()
         if aviso:
             return aviso
-        entradas = [e for e in self.supervisor.listar_cuarentena() if e.get("categoria") == "papelera"]
+        entradas = self.supervisor.apartados()
         if not entradas:
             return "Papelera vacía."
-        return (f"Papelera: {self._n(len(entradas), 'canción', 'canciones')}. "
+        frases = [self._n(n, *self.NOMBRES_SECCION_PAPELERA[s]) for s in ex.SECCIONES_PAPELERA
+                  if (n := sum(1 for e in entradas if e.get("seccion") == s))]
+        cuentas = frases[0] if len(frases) == 1 else ", ".join(frases[:-1]) + " y " + frases[-1]
+        return (f"Papelera: {self._n(len(entradas), 'elemento', 'elementos')}: {cuentas}. "
                 f"{self._enumerar([e.get('nombre', '') for e in entradas])}.")
     _RE_DESCARGA = re.compile(
         r"^(?:miller\s+)?(?:por favor\s+)?(?:puedes\s+|quiero\s+(?:que\s+)?)?(?:descarga(?:r|me|la)?|bajame|bajar|baja)\s+"
@@ -788,57 +1062,124 @@ class Comandos:
         consulta = self._RE_DESCARGA.sub("", str(texto or "").strip())
         consulta = re.sub(r"\s+(?:de|en|desde)\s+(?:youtube|internet)\s*$", "", consulta, flags=re.I)
         return consulta.strip(" .,;:") if consulta.strip(" .,;:") not in ("", "musica", "cancion", "una cancion") else ""
-    def descargar_cancion(self, texto=""):
-        """Descarga en segundo plano (yt-dlp + FFmpeg) a la carpeta audios. Sin red, avisa y sigue."""
+    _RE_URL = re.compile(r"https?://\S+", re.I)
+
+    def con_url_original(self, texto, original):
+        """La frase llega en minúsculas, pero las URL distinguen mayúsculas (el código de un vídeo de YouTube, por
+        ejemplo): se devuelve la frase con cada URL tal como la escribió el usuario."""
+        urls = self._RE_URL.findall(str(original or ""))
+        if not urls:
+            return texto
+        def poner(m):
+            baja = m.group(0).lower()
+            igual = next((u for u in urls if u.lower() == baja), None)
+            return igual or (urls[0] if len(urls) == 1 else m.group(0))
+        return self._RE_URL.sub(poner, str(texto or ""))
+
+    @staticmethod
+    def resumen_descarga(consulta):
+        """Lo que dice al empezar: «la URL» si es un enlace; si es un nombre, el nombre corto (sin repetir todo)."""
+        if re.match(r"(?:https?://|www\.)", consulta, re.I):
+            return "la URL"
+        palabras = consulta.split()
+        corto = " ".join(palabras[:6])
+        if len(corto) > 40:
+            corto = corto[:38].rsplit(" ", 1)[0] or corto[:38]
+        if corto != consulta:
+            corto += "…"
+        return f"«{corto}»"
+
+    def _gestor_descargas(self):
+        """Los tres espacios de DESCARGAR MÚSICA (los mismos que ve la ventana). None si no hay descargador."""
         if descargador_musica is None:
+            return None
+        try:
+            from utilidades import gestor_descargas
+        except Exception as error:
+            print(f"[DESCARGA] Gestor no disponible: {error}")
+            return None
+        gestor = gestor_descargas.compartido()
+        if not getattr(self, "_suscrito_descargas", False):
+            gestor.suscribir(self._descarga_terminada)
+            self._suscrito_descargas = True
+        return gestor
+
+    def _descarga_terminada(self, consulta, resultado):
+        self._ultima_descarga = resultado
+        if not resultado.get("exito"):
+            return
+        try:
+            self.reproductor.actualizar_lista()             # la canción queda disponible al instante
+        except Exception as error:
+            print(f"[DESCARGA] No se pudo actualizar la biblioteca: {error}")
+        registrar = getattr(getattr(self, "memoria", None), "registrar_descarga", None)
+        if callable(registrar):
+            registrar(resultado.get("titulo"))
+
+    def descargar_cancion(self, texto=""):
+        """«Descarga …» desde la voz o el Chat: la canción entra en el primer espacio libre de DESCARGAR MÚSICA
+        (o en su cola si los tres están ocupados). La respuesta no repite la URL entera."""
+        gestor = self._gestor_descargas()
+        if gestor is None:
             return "Módulo de descarga fuera de línea."
         consulta = self.extraer_cancion_descarga(texto)
         if not consulta:
             return "¿Qué canción descargo, señor?"
-        ok_cuota, aviso_cuota = cuota.puede_crecer("archivos", configuracion.CUOTA_DESCARGA_ESTIMADA_MB * 1024 * 1024)
-        if not ok_cuota:
-            return aviso_cuota
         if self.internet is not None and not self.internet.hay_conexion():
             return "Sin conexión a internet. Descarga no disponible."
-        if descargador_musica.obtener_progreso().get("estado") in ("iniciando", "descargando", "convirtiendo"):
-            return "Ya hay una descarga en curso. Espere a que termine."
-        def al_terminar(resultado):
-            self._ultima_descarga = resultado
-            if resultado.get("exito"):
-                print(f"[DESCARGA] Completada: {resultado.get('titulo')}")
-                try:
-                    self.reproductor.actualizar_lista()     # la canción queda disponible al instante
-                except Exception as error:
-                    print(f"[DESCARGA] No se pudo actualizar la biblioteca: {error}")
-                registrar = getattr(getattr(self, "memoria", None), "registrar_descarga", None)
-                if callable(registrar):
-                    registrar(resultado.get("titulo"))
-            else:
-                print(f"[DESCARGA] Fallida: {resultado.get('mensaje')}")
-        self._ultima_descarga = None
-        if descargador_musica.descargar_en_hilo(consulta, callback_final=al_terminar) is None:
-            return "Ya hay una descarga en curso. Espere a que termine."
-        return f"Afirmativo. Descargando {consulta}."
+        ok, mensaje = gestor.enviar(consulta)
+        if not ok:
+            return mensaje
+        respuesta = f"Procediendo con la descarga de {self.resumen_descarga(consulta)}, señor."
+        if "cola" in mensaje:
+            posicion = re.search(r"posici[oó]n (\d+)", mensaje)
+            respuesta += f" Queda en cola{', posición ' + posicion.group(1) if posicion else ''}."
+        return respuesta
+
     def estado_descarga(self):
-        if descargador_musica is None:
+        gestor = self._gestor_descargas()
+        if gestor is None:
             return "Módulo de descarga fuera de línea."
-        p = descargador_musica.obtener_progreso()
-        if p.get("estado") in ("iniciando", "descargando", "convirtiendo"):
-            titulo = p.get("titulo") or "canción"
-            return f"Descarga en curso: {titulo}, {round(p.get('porcentaje') or 0)} %."
+        foto = gestor.estado()
+        sin_red = [e for e in foto["espacios"] if e["estado"] == "esperando_red"]
+        activas = [e for e in foto["espacios"] if e["estado"] == "descargando"]
+        if sin_red and not activas:
+            return (f"Se cortó internet, señor. {len(sin_red)} descarga"
+                    f"{'s esperan' if len(sin_red) > 1 else ' espera'} y sigue{'n' if len(sin_red) > 1 else ''} "
+                    "en cuanto vuelva la conexión.")
+        if activas:
+            partes = [f"{e['titulo'] or self.resumen_descarga(e['consulta'])}, {round(e['porcentaje'] or 0)} %"
+                      for e in activas]
+            extra = f" {len(foto['espera'])} en cola." if foto.get("espera") else ""
+            return "Descarga en curso: " + "; ".join(partes) + "." + extra
         r = getattr(self, "_ultima_descarga", None)
         if not r:
             return "Sin descargas en esta sesión."
         if r.get("exito"):
             return f"Descarga completada: {r.get('titulo')}. Disponible en la biblioteca."
         return f"Descarga fallida. {r.get('mensaje', '')}".strip()
+
     def cancelar_descarga(self):
-        if descargador_musica is None:
+        gestor = self._gestor_descargas()
+        if gestor is None:
             return "Módulo de descarga fuera de línea."
-        if descargador_musica.obtener_progreso().get("estado") not in ("iniciando", "descargando", "convirtiendo"):
+        activas = [e["numero"] for e in gestor.estado()["espacios"] if e["estado"] in ("descargando", "esperando_red")]
+        if not activas:
             return "No hay descarga activa."
-        descargador_musica.cancelar()
-        return "Descarga cancelada."
+        for numero in activas:
+            gestor.cancelar(numero)
+        return "Descarga cancelada." if len(activas) == 1 else f"{len(activas)} descargas canceladas."
+    def ampliar_internet(self):
+        """«Cuéntame más» después de una pregunta a internet: sigue con lo que no cupo en la primera respuesta."""
+        ampliar = getattr(self.internet, "ampliar", None)
+        if not callable(ampliar):
+            return "No tengo nada más que contarle de eso, señor."
+        r = ampliar()
+        if r.get("ok"):
+            return r["texto"] + ("" if r.get("quedan") else " Eso es todo lo que encontré.")
+        if r.get("motivo") == "sin_mas":
+            return f"Eso es todo lo que encontré sobre {r.get('consulta', 'eso')}, señor."
+        return "Aún no me ha preguntado nada a internet, señor."
     def preguntar_internet(self, texto=""):
         """Respuesta corta desde internet. Sin red, avisa y MILLER sigue operativo."""
         if self.internet is None:
@@ -851,15 +1192,18 @@ class Comandos:
         if r.get("ok"):
             return f"{r['texto']} Fuente: {r['fuente']}."
         aprendida = getattr(getattr(self, "memoria", None), "respuesta_aprendida", None)
-        if r.get("motivo") in ("sin_conexion", "error") and callable(aprendida):
+        if r.get("motivo") in ("sin_conexion", "error", "limite", "bloqueado") and callable(aprendida):
             dato = aprendida(texto)
             if dato:
                 return (f"Sin conexión. Dato aprendido el {str(dato.get('fecha', ''))[:10]}: "
                         f"{seguridad.sanear_conocimiento(dato.get('respuesta', ''), 400)}")
         return {"sin_conexion": "Sin conexión a internet. Consulta no disponible, señor.",
                 "vacia": "Indique qué consulto en internet.",
-                "sin_resultados": "Sin resultados concluyentes en la red."}.get(
-                    r.get("motivo"), "Fallo de conexión. Consulta abortada.")
+                "sin_resultados": "Sin resultados concluyentes en la red.",
+                "limite": "Wikipedia me ha limitado las consultas por un rato, señor. Pruebe de nuevo en unos minutos.",
+                "bloqueado": "El buscador ha bloqueado la consulta por ahora, señor. Pruebe más tarde.",
+                "error": "No pude leer la respuesta de internet, señor. Revise la conexión y pruebe de nuevo."}.get(
+                    r.get("motivo"), "No pude consultar internet ahora, señor.")
     def _nombres_pruebas(self, nombres):
         return self._enumerar([self.probador.nombre_legible(n) for n in nombres]) if nombres else ""
     def _describir_prueba(self, r):
@@ -959,6 +1303,23 @@ class Comandos:
     # ------------------------------------------------------------ batería
     def bateria(self):
         return _bateria.describir()
+
+    @staticmethod
+    def espacio_disco():
+        """«¿Cuánto espacio queda?»: lo libre del disco, en corto, y un aviso si queda poco."""
+        try:
+            from utilidades import cuota
+            d = cuota.estado_disco()
+        except Exception:
+            return "No pude medir el disco, señor."
+        libre, total = d["libre"] / 1024 ** 3, d["total"] / 1024 ** 3
+        cifra = f"{libre:.0f} GB" if libre >= 10 else f"{libre:.1f} GB".replace(".", ",")
+        frase = f"Quedan {cifra} libres de {total:.0f} GB, señor."
+        if d.get("nivel") == "critica":
+            frase += " Es muy poco: no guardo recuerdos nuevos ni descargo canciones."
+        elif d.get("nivel") == "baja":
+            frase += " Empieza a quedar poco."
+        return frase
     # ------------------------------------------------------------ ecualizador inteligente
     _RE_BANDA_VALOR = re.compile(r"\b(graves|bajos|bajo|grave|medios|medio|voces|agudos|agudo|brillo|altos)\b"
                                  r"\s*(?:en|a|de|al|hasta)?\s*(-?\d+(?:[.,]\d+)?)")
@@ -1093,7 +1454,7 @@ class Comandos:
         accion, _ = self._limpieza_por_confirmar
         self._limpieza_por_confirmar = None
         if accion["tipo"] == "vaciar":
-            n = self.supervisor.eliminar_de_cuarentena(categorias=accion.get("categorias"))
+            n = self.supervisor.eliminar_de_cuarentena(ids=set(accion["ids"]))
             return (f"Confirmado. {self._n(n, 'archivo eliminado', 'archivos eliminados')}."
                     if n else "Negativo. Nada eliminado.")
         cats = accion["categorias"]
@@ -1108,7 +1469,7 @@ class Comandos:
         aviso = self._sin_supervisor()
         if aviso:
             return aviso
-        entradas = self.supervisor.listar_cuarentena()
+        entradas = self.supervisor.apartados()
         if not entradas:
             return "Cuarentena vacía. Nada que restaurar."
         t = self._normalizar_biblioteca(texto)
@@ -1123,7 +1484,8 @@ class Comandos:
         if not consulta:
             return "¿Qué canción restauro, señor?"
         candidatas = [e for e in entradas
-                      if consulta in self._normalizar_biblioteca(self._sin_extension(e.get("nombre", "")))]
+                      if consulta in self._normalizar_biblioteca(self._sin_extension(e.get("nombre", "")))
+                      or consulta == self._normalizar_biblioteca(e.get("nombre", ""))]
         if not candidatas:
             return f"'{consulta}' no está en cuarentena."
         if len(candidatas) > 1:
@@ -1201,14 +1563,51 @@ class Comandos:
             "BUSCAR_NAVEGADOR": lambda: self.buscar_en_navegador(texto),
             "BUSCAR_ARCHIVO": lambda: self.buscar_archivo(texto),
             "CALCULAR": lambda: self.calcular(texto),
+            "BUSCAR_DOCUMENTOS": lambda: self.buscar_documentos(texto),
+            "INDEXAR_DOCUMENTOS": lambda: self.indexar_documentos(texto),
+            "RESUMIR_DOCUMENTO": lambda: self.resumir_documento(texto),
+            "LISTA_AGREGAR": lambda: self.lista_agregar(texto),
+            "LISTA_VER": lambda: self.lista_ver(texto),
+            "LISTA_HECHO": lambda: self.lista_hecho(texto),
+            "LISTA_QUITAR": lambda: self.lista_quitar(texto),
+            "CONTRASENA": lambda: self.generar_contrasena(texto),
+            "GASTO_AGREGAR": lambda: self.gasto_agregar(texto),
+            "GASTO_TOTAL": lambda: self.gasto_total(texto),
+            "GASTO_BORRAR_ULTIMO": lambda: self.gasto_borrar_ultimo(texto),
+            "ESCUCHA_TOTAL": lambda: self.escucha_total(texto),
+            "DIAS_FECHA": lambda: self.dias_fecha(texto),
+            "CONCENTRACION": lambda: self.concentracion(texto),
+            "RESUMEN_DIA": lambda: self.resumen_dia(texto),
+            "RESOLVER_PROBLEMA": lambda: self.resolver_problema(texto),
+            "SISTEMA_OPERATIVO": lambda: self.sistema_operativo(texto),
+            "IDIOMA": lambda: self.detectar_idioma(texto),
             "ALARMA": lambda: self.gestionar_alarma(texto),
             "BORRAR_CANCION": lambda: self.borrar_cancion(texto),
             "LISTAR_PAPELERA": self.listar_papelera,
+            "RESCATAR_CANCIONES": self.rescatar_canciones,
+            "ME_GUSTA_CANCION": lambda: self.marcar_gusto(1, texto),
+            "NO_ME_GUSTA_CANCION": lambda: self.marcar_gusto(-1, texto),
+            "QUITAR_GUSTO": lambda: self.marcar_gusto(0, texto),
+            "LISTAR_FAVORITAS": self.listar_favoritas,
+            "PONER_FAVORITAS": self.poner_favoritas,
+            "PONER_FAVORITA_DE_MILLER": self.poner_favorita_de_miller,
+            "FAVORITA_DE_MILLER": self.favorita_de_miller_texto,
+            "FAVORITA_DEL_USUARIO": self.favorita_del_usuario,
+            "POR_QUE_CANCION": self.por_que_cancion,
+            "LISTA_SEGURA": lambda: self.lista_segura(texto),
+            "PREDICCION_SALTO": self.prediccion_salto,
+            "PREVISION": lambda: self.prevision_equipo(texto),
+            "MODO_LLAMADA": self.modo_llamada,
+            "FIN_LLAMADA": self.fin_llamada,
+            "SALTOS_MUSICA": self.saltos_musica,
+            "ORDENAR_NOMBRES": self.ordenar_nombres,
+            "DESHACER_NOMBRES": self.deshacer_nombres,
             "VACIAR_PAPELERA": lambda: self.vaciar_cuarentena("papelera"),
             "PAUSAR_SUPERVISOR": self.pausar_supervisor,
             "REANUDAR_SUPERVISOR": self.reanudar_supervisor,
             # Pruebas de módulos (carpeta test/)
             "PREGUNTA_INTERNET": lambda: self.preguntar_internet(texto),
+            "AMPLIAR_CONSULTA": self.ampliar_internet,
             "DESCARGAR_MUSICA": lambda: self.descargar_cancion(texto),
             "ESTADO_DESCARGA": self.estado_descarga,
             "CANCELAR_DESCARGA": self.cancelar_descarga,
@@ -1217,6 +1616,7 @@ class Comandos:
             "RESULTADO_PRUEBAS": self.resultado_pruebas,
             "LISTAR_PRUEBAS": self.listar_pruebas,
             "BATERIA": self.bateria,
+            "ESPACIO_DISCO": self.espacio_disco,
             "ABRIR_ARCHIVO": lambda: self.abrir_archivo(texto),
             "CERRAR_ARCHIVO": lambda: self.cerrar_archivo(texto),
             "VENTANA": lambda: self.controlar_ventana(texto),
@@ -1237,16 +1637,6 @@ class Comandos:
         except Exception as error:
             print(f"[COMANDOS] Error ejecutando rutina: {error}")
             return "Negativo. Informe incompleto."
-    def _reproducir_musica_rutina(self):
-        try:
-            if not self.reproductor.reproducir():
-                return "Biblioteca vacía. Sin canciones."
-            cancion = self.reproductor.obtener_nombre_actual()
-            return f"Cierre de informe. Reproduciendo {cancion}." if cancion else \
-                "Cierre de informe. Música en curso."
-        except Exception as error:
-            print(f"[COMANDOS] Error reproduciendo música de rutina: {error}")
-            return "Negativo. Música de rutina no disponible."
     APPS_ESCRITORIO = ("spotify", "whatsapp", "telegram", "discord", "netflix", "outlook", "teams", "zoom", "steam")
     def _catalogo(self):
         return getattr(self.sistema, "programas", None)
@@ -1310,7 +1700,7 @@ class Comandos:
                 cuantas, mostrado = _ventanas.cerrar(limpio, forzar=forzar)
             except Exception as error:
                 print(f"[COMANDOS] Error cerrando ventanas: {error}")
-                cuantas, mostrado = 0, None
+                cuantas = 0
             if cuantas:
                 extra = f" ({cuantas} ventanas)" if cuantas > 1 else ""
                 return f"Afirmativo. Cerrando {limpio}{extra}." + (" Forzado." if forzar else "")
@@ -1351,7 +1741,7 @@ class Comandos:
             seguridad.alerta(f"Bloqueado abrir como archivo un ejecutable o script: {ruta.name}")
             return f"Por seguridad no abro {ruta.name} como archivo: es un programa o un script."
         try:
-            os.startfile(str(ruta))                    # lo abre su programa predeterminado
+            abrir_con_su_programa(ruta)                    # lo abre su programa predeterminado
         except Exception as error:
             print(f"[COMANDOS] Error abriendo archivo: {error}")
             return f"No pude abrir {ruta.name}."
@@ -1658,13 +2048,7 @@ class Comandos:
         """Quita una canción de la cola por nombre o por posición (1 = la primera).
         Acepta: «quita beta de la cola», «quita la canción dos de la lista de reproducción»,
         «quita la canción en la posición 2», «quítame la pista número tres»."""
-        import unicodedata
-
-        def sin_tildes(valor):
-            return "".join(c for c in unicodedata.normalize("NFD", str(valor or "").lower())
-                           if unicodedata.category(c) != "Mn").strip()
-
-        t = sin_tildes(texto)
+        t = sin_tildes(texto).strip()
         t = re.sub(r"^miller[\s,]+", "", t)
         t = re.sub(r"^(?:quita|quitar|quitame|elimina|eliminar|borra|borrar|saca|sacar)\s+", "", t)
         limpiezas = (

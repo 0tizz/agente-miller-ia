@@ -90,6 +90,42 @@ for _ in range(3):
 c.emociones.contadores["permisos_concedidos"] = 1
 comprobar(c.emociones.factor_iniciativa() > 1.0, f"tras varias negativas es más prudente ({c.emociones.factor_iniciativa()})")
 comprobar(ini.pedir_permiso() == "Permiso para hablar, señor.", "la frase de permiso no cambia")
+print("9. Reposo: inactivo tras 3 min sin órdenes, durmiendo tras 15 min (no con música)")
+e6 = Emociones(ruta=carpeta / "emociones_reposo.json")
+t0 = time.monotonic()
+e6._ultima_orden = t0
+comprobar(e6.reposo(t0 + 60) == "despierto", "recién hablado: despierto")
+comprobar(e6.reposo(t0 + 4 * 60) == "inactivo", "4 min sin órdenes: inactivo")
+comprobar(e6.reposo(t0 + 16 * 60) == "durmiendo", "16 min sin órdenes: durmiendo")
+class _Musica:
+    def esta_reproduciendo(self):
+        return True
+e6.reproductor = _Musica()
+comprobar(e6.reposo(t0 + 16 * 60) == "despierto", "con música sonando no duerme")
+e6.reproductor = None
+print("10. Dudas seguidas: la confusión crece con cada una y un acierto la reinicia")
+e7 = Emociones(ruta=carpeta / "emociones_dudas.json")
+e7.registrar_orden("DESCONOCIDA", "xyzzy", "Orden no comprendida.", ok=False)
+una = e7.intensidad["confusion"]
+e7.registrar_orden("DESCONOCIDA", "xyzzy dos", "Orden no comprendida.", ok=False)
+dos = e7.intensidad["confusion"]
+e7.registrar_orden("DESCONOCIDA", "xyzzy tres", "Orden no comprendida.", ok=False)
+tres = e7.intensidad["confusion"]
+comprobar(0 < una < dos < tres, f"confusión tras 1, 2 y 3 dudas: {una:.2f}, {dos:.2f}, {tres:.2f}")
+e7.registrar_orden("REPRODUCIR_MUSICA", "pon musica", "Reproduciendo Flaca.", ok=True)
+comprobar(e7._dudas == 0, "una orden entendida reinicia las dudas")
+print("11. Humor de fondo: lento, sigue a la valencia de las emociones")
+e8 = Emociones(ruta=carpeta / "emociones_humor.json")
+comprobar(e8.humor == 0.0, "el humor empieza neutro")
+for _ in range(6):
+    e8.registrar_orden("REPRODUCIR_MUSICA", "pon musica", "Reproduciendo Flaca.")
+ahora8 = time.monotonic()
+e8.tick(ahora8 + 60)
+h1 = e8.humor
+comprobar(0 < h1 < 0.1, f"tras un minuto el humor apenas se mueve: {h1:.3f}")
+e8.tick(ahora8 + 3 * 3600)
+comprobar(e8.humor > h1, f"con horas de buenas emociones el humor sube: {e8.humor:.3f}")
+comprobar("humor" in e8.estado(), "el estado expone el humor")
 print()
 print("RESULTADO:", "OK" if not fallos else f"FALLO ({len(fallos)})")
 if fallos:

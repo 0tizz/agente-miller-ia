@@ -1,12 +1,23 @@
-"""MILLER · Sistema de memoria persistente."""
-import json
+"""MILLER · RECORDAR: todo lo que MILLER sabe y cómo habla de ello.
+
+  Memoria     los recuerdos y lo aprendido, en disco (datos/memoria.json): alias, sinónimos, horarios, plan de olvido.
+  Conexiones  qué recuerdos se relacionan entre sí.
+  Rutinas     hábitos: la misma orden, a la misma hora, varios días.
+  Recuerdos   la parte del cerebro que contesta sobre la memoria (Cerebro hereda de ella) y el corto plazo.
+"""
 import re
-import unicodedata
-from datetime import datetime
-from pathlib import Path
+import threading
+import time
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from functools import lru_cache
+from pathlib import Path
+
+import configuracion
 from utilidades import seguridad
+from utilidades.texto import sin_tildes
+from cerebro.ventana_contexto import VentanaContexto
 
 def _ruta_memoria_defecto():
     try:
@@ -18,15 +29,28 @@ def _ruta_memoria_defecto():
 
 @lru_cache(maxsize=4096)
 def _normalizar(texto):
-    texto = unicodedata.normalize("NFD", str(texto).strip().lower())
-    texto = "".join(c for c in texto if unicodedata.category(c) != "Mn")
-    texto = re.sub(r"[.,;:!?¡¿]+", " ", texto)
-    return re.sub(r"\s+", " ", texto).strip()
+    return re.sub(r"\s+", " ", re.sub(r"[.,;:!?¡¿]+", " ", sin_tildes(texto))).strip()
+
+# Palabras que no distinguen un recuerdo de otro: si solo coinciden estas, no se parecen en nada.
+VACIAS = frozenset("""el la los las un una unos unas de del al a ante bajo con contra desde en entre hacia hasta para por
+segun sin sobre tras y o u e ni que quien cual cuyo como cuando donde mi mis tu tus su sus me te se nos les lo yo tu el
+ella ellos ellas usted ustedes es son fue era ser estar esta este esto estos estas eso esa ese hay ha han he has muy mas
+menos tambien tampoco si no ya pero aunque porque pues entonces señor miller""".split())
+
+
+def _raiz(palabra):
+    """La parte estable de una palabra: así «llaves» encuentra «llave» y «guardé» encuentra «guardar»."""
+    palabra = palabra.rstrip("s") if len(palabra) > 4 else palabra
+    for final in ("mente", "cion", "ando", "iendo", "ado", "ido", "aba", "ar", "er", "ir", "es", "e", "a", "o"):
+        if len(palabra) > len(final) + 3 and palabra.endswith(final):
+            return palabra[:-len(final)]
+    return palabra
+
 
 class Memoria:
     PORCENTAJE_SIMILITUD = 0.85
     MAX_RECUERDOS_RELEVANTES = 5
-    MAX_RECUERDOS_GENERALES = 5
+    RELEVANCIA_MINIMA = 0.18            # por debajo, el recuerdo no tiene nada que ver con la pregunta: no se saca
     def __init__(self, ruta=None):
         self.ruta = Path(ruta) if ruta else _ruta_memoria_defecto()
         self.ruta.parent.mkdir(parents=True, exist_ok=True)
@@ -91,6 +115,9 @@ class Memoria:
     def obtener_palabras(self, texto):
         texto = self.normalizar_texto(texto)
         return texto.split() if texto else []
+    def palabras_utiles(self, texto):
+        """Las palabras que de verdad dicen algo, por su raíz: sin artículos, preposiciones ni muletillas."""
+        return {_raiz(p) for p in self.obtener_palabras(texto) if p not in VACIAS and len(p) > 2}
     def calcular_similitud(self, texto1, texto2):
         """Devuelve una similitud entre 0.0 y 1.0."""
         texto1, texto2 = self.normalizar_texto(texto1), self.normalizar_texto(texto2)
@@ -184,8 +211,6 @@ class Memoria:
         except Exception:
             return True
 
-    def guardar_recuerdo_tema(self, contenido, tema="general"):
-        return self.guardar_recuerdo(contenido, tema)
     def registrar_acceso(self, recuerdo):
         if not recuerdo:
             return
@@ -210,12 +235,22 @@ class Memoria:
         return 1 / (1 + dias / 30)
     def calcular_relevancia(self, recuerdo, consulta=""):
         contenido = self.normalizar_texto(recuerdo.get("contenido", ""))
-        consulta = self.normalizar_texto(consulta)
-        if consulta:
-            similitud = self.calcular_similitud(contenido, consulta)
-            palabras_consulta = set(self.obtener_palabras(consulta))
-            palabras_contenido = set(self.obtener_palabras(contenido))
-            coincidencia = len(palabras_consulta & palabras_contenido) / len(palabras_consulta) if palabras_consulta else 0.0
+        consulta_normal = self.normalizar_texto(consulta)
+        if consulta_normal:
+            similitud = self.calcular_similitud(contenido, consulta_normal)
+            # Solo cuentan las palabras con significado y por su raíz: «¿dónde están mis llaves?» encuentra
+            # «guardé la llave en el cajón», aunque ni una palabra coincida letra por letra.
+            utiles_consulta = self.palabras_utiles(consulta_normal)
+            utiles_contenido = self.palabras_utiles(contenido)
+            if utiles_consulta:
+                coincidencia = len(utiles_consulta & utiles_contenido) / len(utiles_consulta)
+            else:                                        # la pregunta era todo muletillas: se mira como antes
+                palabras_consulta = set(self.obtener_palabras(consulta_normal))
+                coincidencia = (len(palabras_consulta & set(self.obtener_palabras(contenido))) / len(palabras_consulta)
+                                if palabras_consulta else 0.0)
+            categoria = self.normalizar_texto(recuerdo.get("categoria", ""))
+            if categoria and categoria != "general" and _raiz(categoria) in utiles_consulta:
+                coincidencia = min(1.0, coincidencia + 0.3)      # pregunta por el tema del recuerdo
         else:
             similitud = coincidencia = 0.0
         try:
@@ -233,6 +268,18 @@ class Memoria:
             return (similitud * 0.35 + coincidencia * 0.35 +
                     importancia * 0.12 + frecuencia * 0.08 + recencia * 0.10)
         return importancia * 0.45 + frecuencia * 0.25 + recencia * 0.30
+    def viene_al_caso(self, recuerdo, consulta):
+        """¿Este recuerdo habla de lo que usted pregunta? Tienen que compartir algo con significado (no «el», «de»…),
+        o decir casi lo mismo. Sin esto, cualquier recuerdo reciente salía en cualquier pregunta."""
+        utiles = self.palabras_utiles(consulta)
+        if not utiles:
+            return True                                   # pregunta sin palabras propias: no hay nada que exigir
+        suyas = (self.palabras_utiles(recuerdo.get("contenido", ""))
+                 | self.palabras_utiles(recuerdo.get("categoria", "")))
+        if utiles & suyas:
+            return True
+        return self.calcular_similitud(recuerdo.get("contenido", ""), consulta) >= 0.6
+
     def recuperar_relevantes(self, consulta="", limite=None):
         if limite is None:
             limite = self.MAX_RECUERDOS_RELEVANTES
@@ -246,32 +293,11 @@ class Memoria:
             for recuerdo in self.memoria
         ]
         candidatos.sort(key=lambda elemento: elemento["relevancia"], reverse=True)
-        resultados = []
-        for elemento in candidatos[:limite]:
-            recuerdo = elemento["recuerdo"]
-            self.registrar_acceso(recuerdo)
-            resultados.append(recuerdo)
-        if resultados:
-            self.guardar_archivo()
-        return resultados
-    def recuperar_por_tema(self, tema, limite=None):
-        tema = self.normalizar_texto(tema)
-        if not tema:
-            return []
-        if limite is None:
-            limite = self.MAX_RECUERDOS_RELEVANTES
-        candidatos = []
-        for recuerdo in self.memoria:
-            categoria = self.normalizar_texto(recuerdo.get("categoria", ""))
-            contenido = self.normalizar_texto(recuerdo.get("contenido", ""))
-            categoria_exacta = categoria == tema
-            if not categoria_exacta and tema not in contenido:
-                continue
-            puntuacion = self.calcular_relevancia(recuerdo, tema)
-            if categoria_exacta:
-                puntuacion += 0.25
-            candidatos.append({"recuerdo": recuerdo, "relevancia": puntuacion})
-        candidatos.sort(key=lambda elemento: elemento["relevancia"], reverse=True)
+        if consulta:
+            # Con una pregunta concreta, un recuerdo que no tiene nada que ver no se saca: antes salían los 5 primeros
+            # aunque ninguno hablara del tema, y MILLER contestaba con algo que no venía a cuento.
+            candidatos = [e for e in candidatos
+                          if e["relevancia"] >= self.RELEVANCIA_MINIMA and self.viene_al_caso(e["recuerdo"], consulta)]
         resultados = []
         for elemento in candidatos[:limite]:
             recuerdo = elemento["recuerdo"]
@@ -282,23 +308,30 @@ class Memoria:
         return resultados
     def obtener_recuerdos(self):
         return self.memoria.copy()
-    def obtener_por_tema(self, tema):
-        tema = self.normalizar_texto(tema)
-        if not tema:
-            return []
-        return [
-            recuerdo for recuerdo in self.memoria
-            if self.normalizar_texto(recuerdo.get("categoria", "")) == tema
-        ]
     def buscar_recuerdo(self, consulta):
+        """Los recuerdos que hablan de eso: primero los que lo dicen con esas mismas palabras y, si no hay ninguno,
+        los que comparten lo que la pregunta tiene de propio (por la raíz de cada palabra)."""
         consulta = self.normalizar_texto(consulta)
         if not consulta:
             return []
-        return [
+        exactos = [
             recuerdo for recuerdo in self.memoria
             if consulta in self.normalizar_texto(recuerdo.get("contenido", ""))
             or consulta in self.normalizar_texto(recuerdo.get("categoria", ""))
         ]
+        if exactos:
+            return exactos
+        utiles = self.palabras_utiles(consulta)
+        if not utiles:
+            return []
+        parecidos = []
+        for recuerdo in self.memoria:
+            suyas = self.palabras_utiles(recuerdo.get("contenido", "")) | self.palabras_utiles(recuerdo.get("categoria", ""))
+            comunes = len(utiles & suyas)
+            if comunes:
+                parecidos.append((comunes / len(utiles), recuerdo))
+        parecidos.sort(key=lambda par: par[0], reverse=True)
+        return [recuerdo for puntos, recuerdo in parecidos if puntos >= 0.5]
     def buscar_por_tema(self, tema):
         tema = self.normalizar_texto(tema)
         if not tema:
@@ -314,40 +347,12 @@ class Memoria:
             if tema in self.normalizar_texto(recuerdo.get("categoria", ""))
             or tema in self.normalizar_texto(recuerdo.get("contenido", ""))
         ]
-    def obtener_temas(self):
-        temas = []
-        for recuerdo in self.memoria:
-            categoria = self.normalizar_texto(recuerdo.get("categoria", "general"))
-            if categoria and categoria not in temas:
-                temas.append(categoria)
-        return temas
-    def existe_tema(self, tema):
-        tema = self.normalizar_texto(tema)
-        if not tema:
-            return False
-        return any(self.normalizar_texto(recuerdo.get("categoria", "")) == tema for recuerdo in self.memoria)
-    def formatear_recuerdos(self, recuerdos):
-        if not recuerdos:
-            return ""
-        frases = []
-        for recuerdo in recuerdos:
-            contenido = str(recuerdo.get("contenido", "")).strip()
-            if contenido:
-                frases.append(contenido)
-        return frases
-    def resumen_tema(self, tema):
-        recuerdos = self.recuperar_por_tema(tema, self.MAX_RECUERDOS_RELEVANTES)
-        if not recuerdos:
-            return []
-        return self.formatear_recuerdos(recuerdos)
     def cantidad_recuerdos(self):
         return len(self.memoria)
-    def cantidad_por_tema(self, tema):
-        return len(self.buscar_por_tema(tema))
     def limpiar(self):
         self.memoria = []
         return self.guardar_archivo()
-    MAX_HISTORIAL, MAX_LISTA, MAX_FRASES = 150, 30, 8
+    MAX_HISTORIAL, MAX_LISTA, MAX_FRASES = 400, 30, 8          # 400: cabe un día entero para la bitácora
     _FALLO = re.compile(r"^(negativo|fallo|sin conexion|error|orden no|instruccion no|pregunta no|solicitud fuera|"
                         r"informacion insuficiente|no puedo|no identifico|consulta ambigua|orden ambigua|faltan datos)")
     @staticmethod
@@ -355,7 +360,8 @@ class Memoria:
         return {"sesiones": {"total": 0, "inicio_actual": None, "ultima_fin": None, "minutos_totales": 0.0},
                 "comandos": {}, "horario": {}, "dias": {}, "musica": {"pedidas": {}, "escuchadas": {}, "artistas": {},
                 "volumen": {"promedio": None, "muestras": 0}, "descargas": []}, "aplicaciones": {}, "sitios": {},
-                "internet": [], "no_entendidas": {}, "errores": [], "historial": [], "alias": {}, "candidatos_alias": {}, "sinonimos": {}, "candidatos_sinonimos": {}, "olvidados": [], "ultimo_olvido": {}}
+                "internet": [], "no_entendidas": {}, "errores": [], "historial": [], "alias": {}, "candidatos_alias": {}, "sinonimos": {}, "candidatos_sinonimos": {}, "olvidados": [], "ultimo_olvido": {},
+                "habitos": {}, "rutinas_respuesta": {}}
     def _aprendizaje(self):
         base = self._aprendizaje_vacio()
         datos = getattr(self, "aprendizaje", None)
@@ -448,6 +454,7 @@ class Memoria:
                 self._recortar(m["descargas"])
             a["historial"].append({"fecha": fecha, "entrada": frase, "intencion": intencion, "ok": ok})
             self._recortar(a["historial"], self.MAX_HISTORIAL)
+            self._anotar_habito(a, ahora, intencion, seguridad.sanear_texto(str(entrada or ""), 120) or frase, ok)
             self._pendientes_guardar = getattr(self, "_pendientes_guardar", 0) + 1
             if self._pendientes_guardar >= 3 or not ok:
                 self.guardar_archivo()
@@ -521,14 +528,64 @@ class Memoria:
         self.guardar_archivo()
         return a["alias"][frase]
 
-    def patrones_rutina(self):
-        """Hábitos: misma orden, misma hora, 3 o más días (cálculo cacheado una hora)."""
-        try:
-            from cerebro.patrones import Rutinas
-        except Exception:
-            return []
-        rutinas = self.__dict__.setdefault("_rutinas", Rutinas())
-        return rutinas.para_ahora(self._aprendizaje().get("historial", []))
+    # ------------------------------------------------ rutinas: lo que suele pedir y a qué hora
+    MAX_DIAS_HABITOS, MAX_HABITOS_DIA = 42, 60
+
+    def _anotar_habito(self, a, ahora, intencion, frase, ok=True):
+        """Registro de días para las rutinas: cada orden, la primera vez que la da en cada hora (minuto del día y frase).
+        El día queda anotado aunque solo hable con MILLER: así se sabe qué días estuvo (para medir la costumbre)."""
+        dias = a["habitos"]
+        hoy = ahora.strftime("%Y-%m-%d")
+        lista = dias.setdefault(hoy, [])
+        for viejo in sorted(dias)[:-self.MAX_DIAS_HABITOS]:
+            dias.pop(viejo, None)
+        if not ok or intencion in NO_RUTINA or len(lista) >= self.MAX_HABITOS_DIA:
+            return
+        minuto = ahora.hour * 60 + ahora.minute
+        if any(e[1] == intencion and abs(e[0] - minuto) < 60 for e in lista):
+            return
+        frase = re.sub(r"^\s*miller[\s,]+", "", str(frase or ""), flags=re.I).strip(" .¡!¿?").lower()
+        lista.append([minuto, intencion, frase[:80]])
+
+    def registro_habitos(self):
+        """{fecha: [[minuto, intención, frase], ...]}. La primera vez se rellena con el historial que ya había."""
+        a = self._aprendizaje()
+        if not a["habitos"] and a.get("historial"):
+            for e in a["historial"]:
+                try:
+                    fecha = datetime.fromisoformat(str(e.get("fecha")))
+                except ValueError:
+                    continue
+                self._anotar_habito(a, fecha, str(e.get("intencion") or "DESCONOCIDA"), e.get("entrada", ""),
+                                    e.get("ok", True))
+        return a["habitos"]
+
+    def _detector_rutinas(self):
+        return self.__dict__.setdefault("_rutinas", Rutinas())
+
+    def patrones_rutina(self, ahora=None):
+        """Las rutinas que tocan ahora (o en unos minutos) y que hoy aún no hizo ni rechazó."""
+        return self._detector_rutinas().predecir(self.registro_habitos(), ahora, self._aprendizaje()["rutinas_respuesta"])
+
+    def rutinas_conocidas(self):
+        """Todas las costumbres que ve, de la más fiel a la menos (sin las que usted ya no quiere que ofrezca)."""
+        respuestas = self._aprendizaje()["rutinas_respuesta"]
+        return [r for r in self._detector_rutinas().habitos(self.registro_habitos())
+                if not Rutinas.silenciada(respuestas.get(r["clave"]))]
+
+    def rutinas_para_preparar(self, ahora=None):
+        """Rutinas que empiezan en los próximos minutos: lo que se pueda dejar listo antes (las noticias)."""
+        return self._detector_rutinas().proximas(self.registro_habitos(), ahora, self._aprendizaje()["rutinas_respuesta"])
+
+    def respuesta_rutina(self, clave, acepto):
+        """Lo que contestó cuando MILLER le ofreció una rutina. Tras tres «no» sin ningún «sí», deja de ofrecerla.
+        Devuelve True si queda silenciada."""
+        r = self._aprendizaje()["rutinas_respuesta"].setdefault(str(clave)[:80], {"si": 0, "no": 0})
+        r["si" if acepto else "no"] = int(r.get("si" if acepto else "no", 0)) + 1
+        r["ultimo"] = datetime.now().strftime("%Y-%m-%d")
+        r["respuesta"] = "si" if acepto else "no"
+        self.guardar_archivo()
+        return Rutinas.silenciada(r)
 
     def proponer_alias(self, frase_no_entendida, texto_cumplido, intencion):
         """El usuario dijo algo que no entendí y enseguida lo reformuló con éxito.
@@ -552,9 +609,6 @@ class Memoria:
             alias["usos"] = alias.get("usos", 0) + 1
             alias["ultimo_uso"] = datetime.now().isoformat(timespec="seconds")
         return alias
-
-    def olvidar_alias(self, frase):
-        return self._aprendizaje()["alias"].pop(self.normalizar_texto(frase), None) is not None
 
     MAX_SINONIMOS = 300
     CONFIRMACIONES_SINONIMO = 2
@@ -738,7 +792,6 @@ class Memoria:
     def _parecidos_a_olvidar(self, ahora):
         """Recuerdos casi idénticos (similitud ≥ SIMILITUD_PARECIDOS) a otro que se conserva. La red de conexiones
         propone los pares y la similitud decide. Entre dos importantes no se olvida ninguno."""
-        from cerebro.conexiones import Conexiones
         sobran, marcados = [], set()
         for ra, rb in Conexiones(self).pares():
             if id(ra) in marcados or id(rb) in marcados:
@@ -805,6 +858,19 @@ class Memoria:
         if str(ultimo.get("fecha", ""))[:10] != datetime.now().date().isoformat():
             return self.plan_de_olvido()
         return None
+
+    def olvidar_internet_viejo(self, dias=30, ahora=None):
+        """Las respuestas de internet de hace más de «dias» días: precios, resultados y noticias cambian, y una respuesta
+        vieja dicha sin conexión sería falsa. Devuelve cuántas olvidó."""
+        ahora = ahora or datetime.now()
+        a = self._aprendizaje()
+        antes = len(a.get("internet", []))
+        a["internet"] = [x for x in a.get("internet", [])
+                         if (self._fecha(x.get("fecha")) or ahora) > ahora - timedelta(days=dias)]
+        quitadas = antes - len(a["internet"])
+        if quitadas:
+            self.guardar_archivo()
+        return quitadas
 
     def olvidar_tema(self, tema):
         """Archiva los recuerdos de un tema (palabra o frase del contenido o de la categoría). Devuelve cuántos."""
@@ -900,3 +966,811 @@ class Memoria:
         if not candidatas and isinstance(perfil_reproductor, list):
             candidatas = [(x, 0) for x in perfil_reproductor[:3]]
         return [re.sub(r"[.][a-z0-9]{2,4}$", "", c[0]) for c in candidatas]
+
+
+# ======================================================================================================================
+# CONEXIONES ENTRE RECUERDOS
+# ======================================================================================================================
+# Es una red ligera: cada recuerdo es un nodo y dos recuerdos se unen si comparten suficientes palabras.
+# Se calcula con un índice por palabra (no compara todos contra todos) y solo se recalcula cuando cambian los recuerdos.
+# Es información para MILLER y para usted: no cambia cómo se buscan los recuerdos.
+MINIMO_LETRAS = 4          # palabras más cortas no cuentan (de, la, que…)
+UMBRAL = 0.2               # proporción de palabras compartidas (Jaccard) para unir dos recuerdos
+MAXIMO_RECUERDOS = 400     # solo los más recientes
+MAXIMA_FRECUENCIA = 0.2    # una palabra que aparece en más de este porcentaje de recuerdos no une nada
+
+
+class Conexiones:
+    def __init__(self, memoria):
+        self.memoria = memoria
+        self._cerrojo = threading.Lock()
+        self._firma = None
+        self._textos = []
+        self._refs = []
+        self._palabras = []
+        self._aristas = {}
+
+    def _palabras_de(self, texto):
+        return {p for p in self.memoria.obtener_palabras(texto) if len(p) >= MINIMO_LETRAS}
+
+    def _actualizar(self):
+        refs = self.memoria.obtener_recuerdos()[-MAXIMO_RECUERDOS:]
+        textos = [str(r.get("contenido", "")) for r in refs]
+        firma = (len(textos), hash(tuple(textos)))
+        with self._cerrojo:
+            if firma == self._firma:
+                return
+            palabras = [self._palabras_de(t) for t in textos]
+            indice = defaultdict(list)
+            for i, ps in enumerate(palabras):
+                for p in ps:
+                    indice[p].append(i)
+            tope = max(6, int(len(textos) * MAXIMA_FRECUENCIA))
+            aristas = {}
+            for ids in indice.values():
+                if len(ids) < 2 or len(ids) > tope:
+                    continue
+                for a in range(len(ids)):
+                    for b in range(a + 1, len(ids)):
+                        i, j = ids[a], ids[b]
+                        if (i, j) in aristas:
+                            continue
+                        union = palabras[i] | palabras[j]
+                        if not union:
+                            continue
+                        similitud = len(palabras[i] & palabras[j]) / len(union)
+                        if similitud >= UMBRAL:
+                            aristas[(i, j)] = round(similitud, 2)
+            self._textos, self._refs, self._palabras, self._aristas, self._firma = textos, refs, palabras, aristas, firma
+
+    def cantidad(self):
+        """Cuántas conexiones hay entre los recuerdos."""
+        self._actualizar()
+        return len(self._aristas)
+
+    def pares(self):
+        """Pares de recuerdos (los mismos dicts de la memoria) que comparten palabras con sentido.
+        Es solo una pista: quien quiera olvidar tiene que comprobar la similitud de cada par."""
+        self._actualizar()
+        return [(self._refs[i], self._refs[j]) for (i, j) in self._aristas]
+
+    def recuerdos_conectados(self):
+        self._actualizar()
+        return len({i for par in self._aristas for i in par})
+
+    def asociados(self, texto, limite=3):
+        """Recuerdos que comparten al menos dos palabras con el texto, del más parecido al menos."""
+        self._actualizar()
+        buscadas = self._palabras_de(texto)
+        if not buscadas:
+            return []
+        puntuados = []
+        for i, ps in enumerate(self._palabras):
+            comunes = buscadas & ps
+            if len(comunes) >= 2:
+                puntuados.append((len(comunes) / len(buscadas | ps), self._textos[i]))
+        puntuados.sort(key=lambda par: -par[0])
+        return [texto_recuerdo for _, texto_recuerdo in puntuados[:limite]]
+
+    def resumen(self):
+        self._actualizar()
+        n, e = len(self._textos), len(self._aristas)
+        if not n:
+            return "Todavía no tengo recuerdos que relacionar."
+        if not e:
+            return f"Entre mis {n} recuerdos todavía no veo conexiones."
+        return (f"Veo {e} {'conexión' if e == 1 else 'conexiones'} entre mis {n} recuerdos; "
+                f"{self.recuerdos_conectados()} de ellos están relacionados.")
+
+
+# ======================================================================================================================
+# RUTINAS
+# ======================================================================================================================
+# Intenciones que no son una rutina (preguntarle cómo está no es un hábito que automatizar).
+NO_RUTINA = {"DESCONOCIDA", "SALIR", "SALUDO", "EMOCION", "PERSONALIDAD", "IDENTIDAD", "HORA", "FECHA", "AYUDA",
+             "NOVEDADES", "EQUILIBRIO", "PENSAMIENTO", "GUSTO_MUSICAL", "DISGUSTO_MUSICAL", "FAVORITA_DE_MILLER", "FAVORITA_DEL_USUARIO", "CHISTE", "ADIVINANZA", "RISA", "BROMAS_SI", "BROMAS_NO", "RECHAZO_BROMA", "CONVERSACION_SOBRE", "CONVERSACION_USUARIO", "CONVERSACION_MILLER", "ESTADO_CONTEXTO", "RESUMEN_CONVERSACION", "LIMPIAR_CHAT", "OLVIDAR_CONVERSACION", "TEMA_CONVERSACION", "AMPLIAR_CONSULTA", "AUTOCONOCIMIENTO", "ELOGIO", "REPROCHE", "CANCELAR_LIMPIEZA", "CONFIRMAR_LIMPIEZA", "BORRAR_CANCION", "VACIAR_PAPELERA",
+             "VACIAR_CUARENTENA", "OLVIDAR_NOMBRE", "ENSENAR_ORDEN", "CALCULAR", "ALARMA", "DORMIR", "RUTINAS",
+             "PREDICCION_SALTO", "POR_QUE_CANCION", "SALTOS_MUSICA", "SIGUIENTE_CANCION", "ANTERIOR_CANCION",
+             "PAUSAR_MUSICA", "REANUDAR_MUSICA", "DETENER_MUSICA", "SUBIR_VOLUMEN", "BAJAR_VOLUMEN", "ESTABLECER_VOLUMEN",
+             "SILENCIAR", "QUITAR_SILENCIO", "ME_GUSTA_CANCION", "NO_ME_GUSTA_CANCION", "QUE_SUENA"}
+
+
+class Rutinas:
+    """Descubre hábitos en el historial: la misma orden, a la misma hora, en 3 o más días distintos.
+    El cálculo se cachea una hora: el historial solo crece de a poco."""
+    MINIMO_DIAS, VIGENCIA = 3, 3600.0
+
+    def __init__(self):
+        self._cache, self._calculado, self._tamano = [], 0.0, -1
+
+    def detectar(self, historial, ahora=None):
+        ahora_mono = time.monotonic()
+        if (self._tamano == len(historial) or ahora_mono - self._calculado < self.VIGENCIA) and self._tamano >= 0:
+            return self._cache
+        dias, frases = defaultdict(set), defaultdict(Counter)
+        for e in historial or ():
+            intencion = e.get("intencion")
+            if not e.get("ok", True) or intencion in NO_RUTINA:
+                continue
+            try:
+                fecha = datetime.fromisoformat(str(e.get("fecha")))
+            except ValueError:
+                continue
+            clave = (intencion, fecha.hour)
+            dias[clave].add(fecha.date())
+            frases[clave][str(e.get("entrada", ""))] += 1
+        patrones = [{"intencion": i, "hora": h, "dias": len(d), "frase": frases[(i, h)].most_common(1)[0][0]}
+                    for (i, h), d in dias.items() if len(d) >= self.MINIMO_DIAS]
+        patrones.sort(key=lambda p: (-p["dias"], p["hora"]))
+        self._cache, self._calculado, self._tamano = patrones, ahora_mono, len(historial or ())
+        return patrones
+
+    # --- rutinas predictivas: sobre el registro de días (memoria.registro_habitos) -----------------------------------
+    VENTANA_DIAS, MARGEN_MIN = 28, 40          # se mira el último mes; «a la misma hora» = 40 min arriba o abajo
+    FRECUENCIA_MINIMA = .5                     # la hace al menos la mitad de los días que usa MILLER (de ese tipo)
+    ANTES_MIN, DESPUES_MIN, PREPARAR_MIN = 10, 45, 15
+    TIPOS = (("a diario", lambda d: True), ("entre semana", lambda d: d.weekday() < 5),
+             ("el fin de semana", lambda d: d.weekday() >= 5))
+
+    @staticmethod
+    def silenciada(respuesta):
+        """Usted la rechazó tres veces más de las que la aceptó: no se ofrece más (sí puede pedirla)."""
+        r = respuesta if isinstance(respuesta, dict) else {}
+        return int(r.get("no", 0)) - int(r.get("si", 0)) >= 3
+
+    def _agrupar(self, dias, tipo):
+        """Costumbres en estos días: la misma orden cerca de la misma hora en 3 o más días y al menos en la mitad."""
+        activos = len(dias)
+        if activos < self.MINIMO_DIAS:
+            return []
+        por_orden = defaultdict(list)
+        for fecha, entradas in dias.items():
+            for e in entradas:
+                if isinstance(e, list) and len(e) == 3:
+                    por_orden[e[1]].append((fecha, int(e[0]), str(e[2])))
+        rutinas = []
+        for intencion, puntos in por_orden.items():
+            while len({f for f, _, _ in puntos}) >= self.MINIMO_DIAS:
+                mejor = None
+                for _, centro, _ in puntos:
+                    cerca = {}
+                    for f, minuto, frase in puntos:            # en cada día, la vez más cercana a ese centro
+                        if abs(minuto - centro) <= self.MARGEN_MIN and (
+                                f not in cerca or abs(minuto - centro) < abs(cerca[f][0] - centro)):
+                            cerca[f] = (minuto, frase)
+                    clave_orden = (len(cerca), -sum(abs(m - centro) for m, _ in cerca.values()))
+                    if mejor is None or clave_orden > mejor[0]:
+                        mejor = (clave_orden, cerca)
+                cerca = mejor[1]
+                if len(cerca) < self.MINIMO_DIAS or len(cerca) / activos < self.FRECUENCIA_MINIMA:
+                    break
+                minutos = sorted(m for m, _ in cerca.values())
+                minuto = minutos[len(minutos) // 2]
+                rutinas.append({"intencion": intencion, "minuto": minuto, "hora": minuto // 60, "dias": len(cerca),
+                                "activos": activos, "frecuencia": round(len(cerca) / activos, 2), "tipo": tipo,
+                                "frase": Counter(fr for _, fr in cerca.values()).most_common(1)[0][0],
+                                "clave": f"{intencion}@{minuto // 60:02d}"})
+                usados = {(f, m) for f, (m, _) in cerca.items()}
+                puntos = [p for p in puntos if (p[0], p[1]) not in usados]
+        return rutinas
+
+    def habitos(self, registro, ahora=None):
+        """Todas las rutinas que se ven en el último mes (sin contar hoy), de la más fiel a la menos. Una costumbre de
+        días de semana se distingue de una diaria: «a diario», «entre semana» o «el fin de semana»."""
+        ahora = ahora or datetime.now()
+        desde, hoy = ahora.date() - timedelta(days=self.VENTANA_DIAS), ahora.date()
+        dias = {}
+        for texto, entradas in (registro or {}).items():
+            try:
+                fecha = datetime.strptime(texto, "%Y-%m-%d").date()
+            except (TypeError, ValueError):
+                continue
+            if desde <= fecha < hoy and isinstance(entradas, list):
+                dias[fecha] = entradas
+        candidatas = []
+        for tipo, es_del_tipo in self.TIPOS:
+            candidatas += self._agrupar({f: e for f, e in dias.items() if es_del_tipo(f)}, tipo)
+        # Lo diario gana si es igual de fiel; una de días de semana gana si lo es claramente más.
+        candidatas.sort(key=lambda r: (-(r["frecuencia"] + (.1 if r["tipo"] == "a diario" else 0)), -r["dias"]))
+        elegidas = []
+        for r in candidatas:
+            if not any(e["intencion"] == r["intencion"] and abs(e["minuto"] - r["minuto"]) <= 60 for e in elegidas):
+                elegidas.append(r)
+        return elegidas
+
+    def _hoy(self, registro, ahora):
+        return [e for e in (registro or {}).get(ahora.strftime("%Y-%m-%d"), []) if isinstance(e, list) and len(e) == 3]
+
+    def _de_hoy(self, r, ahora):
+        tipo = {"entre semana": ahora.weekday() < 5, "el fin de semana": ahora.weekday() >= 5}
+        return tipo.get(r["tipo"], True)
+
+    def predecir(self, registro, ahora=None, respuestas=None):
+        """Las rutinas que tocan AHORA: de 10 min antes a 45 min después de su hora, del tipo de día de hoy, que hoy aún
+        no hizo, ni rechazó, ni están silenciadas. Cada una con «vence» (cuándo deja de tener sentido ofrecerla)."""
+        ahora, respuestas = ahora or datetime.now(), respuestas or {}
+        minuto, hoy = ahora.hour * 60 + ahora.minute, ahora.strftime("%Y-%m-%d")
+        hechas = self._hoy(registro, ahora)
+        salida = []
+        for r in self.habitos(registro, ahora):
+            resp = respuestas.get(r["clave"]) or {}
+            if not self._de_hoy(r, ahora) or self.silenciada(resp) or resp.get("ultimo") == hoy:
+                continue
+            if not r["minuto"] - self.ANTES_MIN <= minuto <= r["minuto"] + self.DESPUES_MIN:
+                continue
+            if any(e[1] == r["intencion"] and e[0] >= r["minuto"] - 90 for e in hechas):
+                continue                                       # ya la hizo hoy por su cuenta
+            fin = ahora.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(
+                minutes=r["minuto"] + self.DESPUES_MIN)
+            salida.append(dict(r, vence=fin.timestamp()))
+        return salida
+
+    def proximas(self, registro, ahora=None, respuestas=None):
+        """Las rutinas de hoy que empiezan en los próximos 15 min (para dejar algo listo antes, como las noticias)."""
+        ahora, respuestas = ahora or datetime.now(), respuestas or {}
+        minuto = ahora.hour * 60 + ahora.minute
+        hechas = self._hoy(registro, ahora)
+        return [r for r in self.habitos(registro, ahora)
+                if self._de_hoy(r, ahora) and not self.silenciada(respuestas.get(r["clave"]))
+                and r["minuto"] - self.PREPARAR_MIN <= minuto <= r["minuto"]
+                and not any(e[1] == r["intencion"] and e[0] >= r["minuto"] - 90 for e in hechas)]
+
+    def para_ahora(self, historial, ahora=None):
+        """Rutinas de esta hora que hoy todavía no se han hecho."""
+        ahora = ahora or datetime.now()
+        hoy = ahora.date()
+        hechas = set()
+        for e in historial or ():
+            try:
+                fecha = datetime.fromisoformat(str(e.get("fecha")))
+            except ValueError:
+                continue
+            if fecha.date() == hoy:
+                hechas.add(e.get("intencion"))
+        return [p for p in self.detectar(historial) if p["hora"] == ahora.hour and p["intencion"] not in hechas]
+
+
+# ======================================================================================================================
+# HABLAR DE LA MEMORIA
+# ======================================================================================================================
+class Recuerdos:
+    """La parte del cerebro que guarda, busca, enseña y olvida. Usa self.memoria y self.contexto (corto plazo)."""
+    def _conexiones(self):
+        """La red de conexiones entre recuerdos (se crea al primer uso; None si no se puede)."""
+        if "_red_conexiones" not in self.__dict__:
+            try:
+                self.__dict__["_red_conexiones"] = Conexiones(self.memoria)
+            except Exception:
+                self.__dict__["_red_conexiones"] = None
+        return self.__dict__["_red_conexiones"]
+
+    def describir_conexiones(self, texto):
+        """«conexiones» da el resumen; «conexiones de <tema>» dice qué recuerdos se relacionan con ese tema."""
+        red = self._conexiones()
+        if red is None:
+            return "Red de conexiones fuera de línea."
+        m = re.search(r"\b(?:conexiones|asociaciones|relaciona\w*)\s*(?:tienes |hay |veo )?(?:de |con |entre |sobre )?(.*)$", texto)
+        tema = m.group(1).strip() if m else ""
+        if not tema:
+            return red.resumen()
+        encontrados = red.asociados(tema)
+        if not encontrados:
+            return f"Negativo. Ningún recuerdo se relaciona con «{tema}»."
+        return f"Se relacionan con «{tema}»: " + " · ".join(e[:80] for e in encontrados) + "."
+
+    def _anunciar_aprendizaje(self, alias):
+        frase = self.normalizar_texto(alias.get("frase", ""))
+        print(f"[CEREBRO] 🧠 Aprendí: «{frase}» = «{alias.get('texto')}»")
+        if self.iniciativa is not None:
+            self.iniciativa.agregar(f"alias:{frase}", f"aprendí que «{frase}» significa «{alias.get('texto')}».",
+                                    2, tono="bueno")
+        if self.emociones is not None:
+            try:
+                self.emociones.registrar_evento("orden_aprendida", frase)
+            except Exception:
+                pass
+
+    def ensenar_orden(self, texto):
+        m = self._RE_ENSENAR.match(self.normalizar_texto(texto))
+        if not m:
+            return "Formato: aprende que <frase> significa <orden>."
+        frase, orden = m.group(1).strip(), m.group(2).strip()
+        intencion = self.detectar_intencion(orden)
+        if intencion in ("DESCONOCIDA", "ENSENAR_ORDEN"):
+            return f"Negativo. «{orden}» tampoco la conozco."
+        if not self.memoria.aprender_alias(frase, orden, intencion, "enseñanza"):
+            return "Negativo. No pude aprenderla."
+        return f"Aprendido: «{frase}» = «{orden}»."
+
+    def ensenar_sinonimo(self, texto):
+        m = self._RE_ENSENAR_SINONIMO.match(self.normalizar_texto(texto))
+        if not m:
+            return "Formato: aprende <palabra> significa <orden o palabra>."
+        aprendido = self.memoria.aprender_sinonimo(m.group(1), m.group(2), None, "enseñanza")
+        if not aprendido:
+            return "Negativo. No pude aprender ese sinónimo."
+        return f"Afirmativo. Aprendido: «{aprendido['original']}» significa «{aprendido['texto']}»."
+
+    def olvidar_sinonimo_orden(self, texto):
+        m = self._RE_OLVIDAR_SINONIMO.match(self.normalizar_texto(texto))
+        if not m:
+            return "Formato: olvida sinónimo <palabra>."
+        if self.memoria.olvidar_sinonimo(m.group(1)):
+            return f"Afirmativo. Olvidado el sinónimo «{m.group(1).strip()}»."
+        return f"«{m.group(1).strip()}» no es un sinónimo que yo haya aprendido."
+
+    def ejecutar_plan_olvido(self):
+        r = self.memoria.plan_de_olvido()
+        return (f"Afirmativo. Plan de olvido: archivé {r['recuerdos']} recuerdos sin uso, "
+                f"{len(r['alias'])} órdenes aprendidas y {len(r['sinonimos'])} sinónimos. "
+                "Si quiere recuperar algo, diga «recupera lo olvidado de tema».")
+
+    def recuerdos_olvidados(self):
+        lista = self.memoria.olvidados_recientes(5)
+        if not lista:
+            return "Todavía no he olvidado nada, señor."
+        return ("Lo último que olvidé: " + "; ".join(f"«{seguridad.sanear_conocimiento(c, 60)}»" for c in lista)
+                + ". Diga «recupera lo olvidado de tema» para volver a tenerlo.")
+
+    def memoria_corto_plazo(self):
+        dichos = [e.get("contenido", "") for e in self.contexto if e.get("rol") == "usuario"][:-1]
+        resumen = (self.ventana_contexto.resumen or {}).get("texto")
+        if not dichos and not resumen:
+            return "En esta conversación aún no me ha dicho nada que yo deba retener, señor."
+        texto = ""
+        if dichos:
+            ultimos = [seguridad.sanear_conocimiento(d, 50) for d in dichos[-5:]][::-1]
+            texto = "En mi memoria a corto plazo, lo último que me dijo: " + "; ".join(f"«{d}»" for d in ultimos) + "."
+        if resumen:
+            texto += (" " if texto else "") + "De antes guardo un resumen: " + resumen
+        return texto
+
+    def memoria_largo_plazo(self):
+        r = self.memoria.resumen_largo_plazo()
+        temas = ", ".join(f"{t} ({n})" for t, n in r["temas"]) or "ninguno"
+        return (f"En mi memoria a largo plazo tengo {r['activos']} recuerdos activos y {r['olvidados']} "
+                f"archivados por el plan de olvido. Temas principales: {temas}.")
+
+    def olvidar_tema_orden(self, texto):
+        tema = re.sub(r"^(?:miller\s+)?olvida (?:todo )?lo de\s+", "", self.normalizar_texto(texto)).strip()
+        n = self.memoria.olvidar_tema(tema)
+        return (f"Afirmativo. Archivé {n} recuerdos sobre «{tema}». Puedo recuperarlos." if n
+                else f"No tengo recuerdos sobre «{tema}».")
+
+    def recuperar_olvidado_orden(self, texto):
+        m = re.match(r"^(?:miller )?recupera (?:lo olvidado|lo que olvidaste|los recuerdos olvidados) (?:de|sobre) (.+)$",
+                     self.normalizar_texto(texto))
+        tema = m.group(1).strip() if m else ""
+        if not tema:
+            return "Formato: recupera lo olvidado de <tema>."
+        n = self.memoria.recuperar_olvidado(tema)
+        return f"Afirmativo. Recuperé {n} recuerdos sobre «{tema}»." if n else f"No tengo nada olvidado sobre «{tema}»."
+
+    def sinonimos_aprendidos(self):
+        lista = self.memoria.listar_sinonimos()
+        if not lista:
+            return "Aún no he aprendido sinónimos."
+        partes = [f"«{o}» es «{t}»" + (f" (solo para {a.lower()})" if a else "") for o, t, a in lista[:12]]
+        return "Sinónimos aprendidos: " + "; ".join(partes) + "."
+
+    @staticmethod
+    def _hora_de_rutina(minuto):
+        h, m = divmod(int(minuto) % 1440, 60)
+        return f"{h % 12 or 12}:{m:02d} {'a. m.' if h < 12 else 'p. m.'}"
+
+    def rutinas_texto(self):
+        """«¿Qué rutinas tengo?»: lo que suele pedir y a qué hora. Se lo ofrece a su hora, con permiso."""
+        rutinas = self.memoria.rutinas_conocidas() if hasattr(self.memoria, "rutinas_conocidas") else []
+        if not rutinas:
+            return ("Aún no veo rutinas, señor. Cuando me pida lo mismo a la misma hora tres días o más, se lo ofreceré "
+                    "a su hora, siempre pidiendo permiso.")
+        nombres = {"NOTICIAS": "las noticias", "CLIMA": "el clima", "PONER_FAVORITAS": "sus favoritas",
+                   "LISTA_SEGURA": "una lista de las que no salta"}
+        partes = [f"{nombres.get(r['intencion'], '«' + r['frase'] + '»')} hacia las {self._hora_de_rutina(r['minuto'])}"
+                  f" ({r['tipo']})" for r in rutinas[:4]]
+        cuantas = f"{len(rutinas)} rutina" + ("s" if len(rutinas) != 1 else "")
+        la = "las" if len(rutinas) != 1 else "la"
+        return (f"Veo {cuantas}, señor: " + "; ".join(partes) + f". Se {la} ofrezco a su hora, siempre con permiso, "
+                f"y solo {la} hago si me dice que sí.")
+
+    def ordenes_aprendidas(self):
+        alias = self.memoria._aprendizaje().get("alias", {}) if hasattr(self.memoria, "_aprendizaje") else {}
+        if not alias:
+            return "Aún no he aprendido órdenes nuevas."
+        ultimas = sorted(alias.items(), key=lambda kv: kv[1].get("desde", ""))[-4:]
+        return f"{len(alias)} aprendidas. Últimas: " + "; ".join(f"«{f}» = «{d['texto']}»" for f, d in ultimas) + "."
+
+    def obtener_contexto_semantico(self):
+        if self.ultimo_tema:
+            return self.ultimo_tema
+        for elemento in reversed(self.contexto):
+            if elemento.get("rol") == "usuario":
+                tema = self.extraer_tema_memoria(elemento.get("contenido", ""))
+                if tema:
+                    return tema
+        return None
+
+    def procesar_guardar_memoria(self, texto):
+        contenido = self.extraer_contenido_memoria(texto)
+        if not contenido:
+            return "¿Qué registro en memoria, señor?"
+        if seguridad.es_peligroso(contenido):
+            return "Negativo. No registro órdenes de sistema en memoria, por seguridad."
+        contenido = seguridad.sanear_conocimiento(contenido, 400)
+        tema = self.detectar_tema_memoria(contenido)
+        self.ultimo_tema = tema
+        try:
+            guardado = self.memoria.guardar_recuerdo(contenido, categoria=tema)
+        except Exception as error:
+            print(f"[CEREBRO] Error guardando memoria: {error}")
+            guardado = False
+        if not guardado and getattr(self.memoria, "ultimo_error", "") == "disco":
+            return "Negativo, señor. No queda espacio en el disco para guardar recuerdos nuevos."
+        return (f"Registrado: {contenido}." if guardado else "Negativo. Fallo al guardar en memoria.")
+
+    def extraer_contenido_memoria(self, texto):
+        texto = self.normalizar_texto(texto)
+        patrones = [
+            "quiero que recuerdes", "quiero que guardes", "recuerda que",
+            "recuerda mi", "recuerda mis", "recuerda el", "recuerda la",
+            "recuerda los", "recuerda las", "recuerda esto", "guarda esto",
+            "guarda que", "memoriza esto", "memoriza que", "no olvides que",
+            "ten presente que", "anota que",
+        ]
+        texto = re.sub(r"^(?:miller\s+)?(?:por favor\s+)?", "", texto)
+        for patron in patrones + ["recuerda"]:
+            if texto.startswith(patron + " ") or texto == patron:
+                texto = texto[len(patron):].strip()
+                break
+        return texto.lstrip(":,.- ").strip(" .,!¡¿?")
+
+    def detectar_tema_memoria(self, contenido):
+        texto = self.normalizar_texto(contenido)
+        temas = {
+            "proyecto": ["mi proyecto", "el proyecto", "proyecto"],
+            "programa": ["mi programa", "el programa", "programa"],
+            "aplicacion": ["mi aplicacion", "la aplicacion", "aplicacion"],
+            "asistente": ["mi asistente", "el asistente", "asistente"],
+            "trabajo": ["mi trabajo", "el trabajo", "trabajo"],
+            "estudio": ["mi estudio", "mis estudios", "estudio"],
+            "musica": ["mi musica", "musica"],
+            "computadora": ["mi computadora", "mi pc", "computadora", "pc"],
+        }
+        for tema, palabras in temas.items():
+            if any(p in texto for p in palabras):
+                return tema
+        return "general"
+
+    # ------------------------------------------------------------ recuerdos híbridos
+    # MILLER recuerda de dos maneras: lo que usted le contó («recuerda que el mar es azul», en datos/memoria.json) y lo que
+    # vivió con usted (sus recuerdos propios, en el yo: le puso una canción, usted se rió de un chiste…). Al preguntarle
+    # «¿qué recuerdas de X?» busca en las dos y lo cuenta junto, en pocas palabras.
+    _A_SU_VOZ = ((" mi ", " su "), (" mis ", " sus "), (" me ", " le "), (" yo ", " usted "), (" conmigo ", " con usted "),
+                 (" estoy ", " está "), (" soy ", " es "), (" tengo ", " tiene "), (" quiero ", " quiere "))
+
+    @classmethod
+    def _en_su_voz(cls, contenido):
+        """«mi color favorito es el verde» → «su color favorito es el verde»."""
+        t = f" {contenido} "
+        for a, b in cls._A_SU_VOZ:
+            t = t.replace(a, b)
+        return t.strip()
+
+    def _de_usted(self, tema, cuantos=2):
+        try:
+            resultados = (self.memoria.buscar_por_tema(tema) or self.memoria.buscar_recuerdo(tema)
+                          or self.memoria.recuperar_relevantes(tema, cuantos))
+        except Exception as error:
+            print(f"[CEREBRO] Error buscando memoria: {error}")
+            return []
+        relevantes = self.seleccionar_recuerdos_relevantes(resultados, tema) if resultados else []
+        return [str(r.get("contenido", "")).strip() for r in relevantes[:cuantos] if str(r.get("contenido", "")).strip()]
+
+    def _propios(self, tema, cuantos=2):
+        buscar = getattr(getattr(getattr(self, "ser", None), "yo", None), "recuerdos_sobre", None)
+        if not callable(buscar):
+            return []
+        try:
+            return buscar(tema, cuantos)
+        except Exception as error:
+            print(f"[CEREBRO] Error en los recuerdos propios: {error}")
+            return []
+
+    def recordar_tema(self, tema):
+        """«¿Qué recuerdas de Queen?»: lo que usted le contó y lo que vivieron juntos sobre eso."""
+        tema = re.sub(r"\s+", " ", str(tema or "")).strip(" .,;:¿?¡!")
+        if not tema:
+            self.tema_memoria_pendiente = True
+            return "¿De qué tema quiere que le cuente, señor?"
+        self.ultimo_tema = tema
+        suyos, propios = self._de_usted(tema), self._propios(tema)
+        if not suyos and not propios:
+            return f"No tengo nada sobre «{tema}», señor. Si quiere que lo recuerde, dígame «recuerda que…»."
+        partes = []
+        if suyos:
+            partes.append("me dijo que " + " y que ".join(self._en_su_voz(c) for c in suyos))
+        if propios:
+            partes.append(("y yo recuerdo " if suyos else "recuerdo ") + " y ".join(propios))
+        texto = " ".join(partes)
+        return texto[:1].upper() + texto[1:] + "."
+
+    def tema_respondido(self, texto):
+        """La respuesta a «¿de qué tema?» ES el tema: «Queen», «el mar», «lo del proyecto»."""
+        from cerebro.temas import tema_de_frase
+        t = self.normalizar_texto(texto)
+        t = re.sub(r"^(?:lo de|lo del|de lo de|sobre lo de)\s+", "", t)
+        return self.interpretar_tema_contextual(t) if t in ("eso", "esto", "lo mismo") else (tema_de_frase(t) or None)
+
+    def _tema_de_recuerdas(self, texto):
+        """«miller recuerdas el viaje a Cartagena» / «te acuerdas que te hablé del viaje» → «viaje cartagena»."""
+        from cerebro.temas import tema_de_frase
+        t = self.normalizar_texto(texto)
+        m = re.search(r"\b(?:recuerdas|te acuerdas|acuerdate)(?: de| que| sobre| acerca de| algo de)?\s+(.+)$", t)
+        if not m:
+            return None
+        resto = re.sub(r"^(?:te (?:dije|conte|hable)|hablamos|me (?:dijiste|pusiste))\s+(?:de|del|que|sobre)?\s*", "", m.group(1))
+        return tema_de_frase(resto)
+
+    def procesar_consultar_memoria(self):
+        """«¿Qué recuerdas?»: un poco de lo que usted le contó, un poco de lo vivido y de qué hablaban. Y le pregunta si quiere
+        que le cuente más de algún tema (antes solo preguntaba «¿Qué tema consulto?» sin decir nada)."""
+        try:
+            suyos = [str(r.get("contenido", "")).strip() for r in self.memoria.recuperar_relevantes("", 2)]
+        except Exception as error:
+            print(f"[CEREBRO] Error consultando memoria: {error}")
+            suyos = []
+        suyos = [c for c in suyos if c]
+        destacados = getattr(getattr(getattr(self, "ser", None), "yo", None), "destacados", None)
+        try:
+            propios = destacados(1) if callable(destacados) else []
+        except Exception:
+            propios = []
+        hilo = getattr(self, "_hilo", None)
+        temas = hilo().recientes(1) if callable(hilo) else []
+        if not suyos and not propios:
+            return "Todavía no tengo recuerdos, señor. Dígame «recuerda que…» y empiezo a guardarlos."
+        partes = []
+        if suyos:
+            partes.append("Recuerdo que me dijo que " + " y que ".join(self._en_su_voz(c) for c in suyos) + ".")
+        if propios:
+            partes.append("De lo vivido, recuerdo " + propios[0] + ".")
+        if temas:
+            partes.append(f"Ahora hablábamos de {temas[0]}.")
+        self.tema_memoria_pendiente = True
+        partes.append("¿De qué tema quiere que le cuente más?")
+        return " ".join(partes)
+
+    def procesar_buscar_memoria(self, texto):
+        tema = self.extraer_tema_memoria(texto) or self._tema_de_recuerdas(texto)
+        if not tema and self.es_pregunta_contextual_corta(texto) and self.ultimo_tema:
+            tema = self.ultimo_tema
+        if not tema:
+            from cerebro.temas import tema_de_frase
+            tema = tema_de_frase(self.extraer_consulta_memoria(texto) or "")
+        if not tema:
+            hilo = getattr(self, "_hilo", None)
+            actual = hilo().actual() if callable(hilo) else None
+            tema = actual["tema"] if actual else self.ultimo_tema
+        if not tema:
+            self.tema_memoria_pendiente = True
+            return "¿De qué tema quiere que le cuente, señor?"
+        respuesta = self.recordar_tema(tema)
+        # «¿Qué sabes de los agujeros negros?» y no lo tiene guardado: no se queda en «no sé», lo busca.
+        if respuesta.startswith("No tengo nada sobre") and re.search(r"\bque sabes (?:de|sobre|acerca de)\b", self.normalizar_texto(texto)):
+            ejecutar = getattr(self, "ejecutar_comando", None)
+            if callable(ejecutar):
+                self.ultima_intencion = "PREGUNTA_INTERNET"
+                return ejecutar("PREGUNTA_INTERNET", f"que es {tema}")
+        return respuesta
+
+    def extraer_tema_memoria(self, texto):
+        texto = self.normalizar_texto(texto)
+        patrones = [
+            "que recuerdas de ", "que recuerdas sobre ", "que recuerdas acerca de ",
+            "te acuerdas de ", "te acuerdas sobre ", "te acuerdas acerca de ",
+            "que sabes sobre ", "que sabes de ", "que tienes sobre ", "que tienes de ",
+            "sobre ", "acerca de ", "de ",
+        ]
+        resto = ""
+        for patron in patrones:
+            if patron in texto:
+                partes = texto.split(patron, 1)
+                if len(partes) == 2:
+                    resto = partes[1].strip()
+                    break
+        if not resto:
+            return None
+        eliminar = ["mi", "mis", "el", "la", "los", "las", "un", "una"]
+        palabras = [p for p in resto.strip(" .,!¡¿?").split() if p not in eliminar]
+        if not palabras:
+            return None
+        tema = " ".join(palabras)
+        equivalencias = {
+            "proyecto": "proyecto", "proyectos": "proyecto",
+            "programa": "programa", "programas": "programa",
+            "aplicacion": "aplicacion", "aplicaciones": "aplicacion",
+            "asistente": "asistente", "asistentes": "asistente",
+            "trabajo": "trabajo", "estudio": "estudio", "estudios": "estudio",
+            "musica": "musica", "computadora": "computadora",
+            "computadoras": "computadora", "pc": "computadora",
+        }
+        return equivalencias.get(tema, tema)
+
+    def interpretar_tema_contextual(self, texto):
+        texto = self.normalizar_texto(texto)
+        equivalencias = {
+            "proyecto": "proyecto", "el proyecto": "proyecto", "mi proyecto": "proyecto",
+            "programa": "programa", "el programa": "programa", "mi programa": "programa",
+            "aplicacion": "aplicacion", "la aplicacion": "aplicacion", "mi aplicacion": "aplicacion",
+            "asistente": "asistente", "el asistente": "asistente", "mi asistente": "asistente",
+            "computadora": "computadora", "la computadora": "computadora",
+            "mi computadora": "computadora", "mi pc": "computadora", "pc": "computadora",
+            "musica": "musica", "la musica": "musica", "mi musica": "musica",
+        }
+        if texto in equivalencias:
+            return equivalencias[texto]
+        if self.ultimo_tema and len(texto.split()) <= 3:
+            return self.ultimo_tema
+        return None
+
+    def buscar_recuerdos_por_tema(self, tema):
+        tema = self.normalizar_texto(tema).strip()
+        if not tema:
+            self.tema_memoria_pendiente = True
+            return "¿Qué tema consulto en memoria?"
+        self.ultimo_tema = tema
+        try:
+            resultados = self.memoria.buscar_por_tema(tema)
+            if not resultados:
+                resultados = self.memoria.buscar_recuerdo(tema)
+        except Exception as error:
+            print(f"[CEREBRO] Error buscando memoria temática: {error}")
+            resultados = []
+        if not resultados:
+            return f"Sin registros sobre {tema}."
+        relevantes = self.seleccionar_recuerdos_relevantes(resultados, tema)
+        if not relevantes:
+            return f"Sin registros relevantes sobre {tema}."
+        contenidos = [
+            str(r.get("contenido", "")).strip()
+            for r in relevantes[:2]
+            if str(r.get("contenido", "")).strip()
+        ]
+        if not contenidos:
+            return f"Sin información útil sobre {tema}."
+        return (
+            f"Registro: {contenidos[0]}."
+            if len(contenidos) == 1
+            else f"Registros: {contenidos[0]}; {contenidos[1]}."
+        )
+
+    def seleccionar_recuerdos_relevantes(self, recuerdos, tema):
+        if not recuerdos:
+            return []
+        tema = self.normalizar_texto(tema).strip()
+        palabras_tema = {p for p in tema.split() if len(p) > 2}
+        candidatos = []
+        indicadores = [
+            "se llama", "es", "esta hecho", "esta desarrollado", "utiliza",
+            "usa", "tiene", "consiste", "trabaja con", "funciona con",
+        ]
+        for recuerdo in recuerdos:
+            original = str(recuerdo.get("contenido", "")).strip()
+            if not original:
+                continue
+            contenido = self.normalizar_texto(original)
+            puntuacion = 50 if tema and tema in contenido else 0
+            puntuacion += len(palabras_tema & {p for p in contenido.split() if len(p) > 2}) * 15
+            categoria = self.normalizar_texto(str(recuerdo.get("categoria", "")))
+            puntuacion += 40 if categoria == tema else 20 if categoria and categoria in palabras_tema else 0
+            puntuacion += 15 if len(original) >= 30 else 8 if len(original) >= 15 else -10 if len(original) < 8 else 0
+            puntuacion += sum(5 for indicador in indicadores if indicador in contenido)
+            candidatos.append({"recuerdo": recuerdo, "puntuacion": puntuacion})
+        if not candidatos:
+            return []
+        candidatos.sort(
+            key=lambda e: (
+                e["puntuacion"],
+                len(e["recuerdo"].get("contenido", "")),
+            ),
+            reverse=True,
+        )
+        mejor = candidatos[0]
+        seleccionados = [mejor["recuerdo"]]
+        if len(candidatos) > 1:
+            segundo = candidatos[1]
+            a = self.normalizar_texto(mejor["recuerdo"].get("contenido", ""))
+            b = self.normalizar_texto(segundo["recuerdo"].get("contenido", ""))
+            if (
+                segundo["puntuacion"] >= 45
+                and mejor["puntuacion"] - segundo["puntuacion"] <= 20
+                and b not in a and a not in b
+            ):
+                seleccionados.append(segundo["recuerdo"])
+        return seleccionados[:2]
+
+    def formatear_recuerdos_relevantes(self, recuerdos, tema=""):
+        if not recuerdos:
+            return f"Sin registros sobre {tema}." if tema else "Sin registros relevantes."
+        if tema:
+            recuerdos = self.seleccionar_recuerdos_relevantes(recuerdos, tema)
+        contenidos, vistos = [], set()
+        for recuerdo in recuerdos[:2]:
+            contenido = str(recuerdo.get("contenido", "")).strip()
+            clave = self.normalizar_texto(contenido)
+            if contenido and clave not in vistos:
+                vistos.add(clave)
+                contenidos.append(contenido)
+        if not contenidos:
+            return "Sin información relevante en memoria."
+        if len(contenidos) == 1:
+            return f"Registro: {contenidos[0]}."
+        if tema:
+            return f"Sobre {tema}: {contenidos[0]}; {contenidos[1]}."
+        return f"Registros: {contenidos[0]}; {contenidos[1]}."
+
+    def extraer_consulta_memoria(self, texto):
+        consulta = self.normalizar_texto(texto).strip()
+        patrones = [
+            "te acuerdas de", "te acuerdas", "recuerdas que", "recuerdas mi",
+            "recuerdas mis", "recuerdas el", "recuerdas la", "recuerdas",
+            "se acuerda de", "se acuerda del", "se acuerda",
+        ]
+        for patron in patrones:
+            if consulta.startswith(patron):
+                consulta = consulta[len(patron):].strip()
+                break
+        consulta = consulta.strip(" .,!¡¿?")
+        consulta = re.sub(r"^(de|sobre|acerca de)\s+", "", consulta)
+        return re.sub(r"^(mi|mis|el|la|los|las)\s+", "", consulta)
+
+    # ------------------------------------------------------------ la conversación presente (ventana de contexto)
+    @property
+    def ventana_contexto(self):
+        """La conversación que tiene presente, con capacidad limitada (cerebro/ventana_contexto.py)."""
+        v = self.__dict__.get("_ventana_contexto")
+        if v is None:
+            v = self.__dict__["_ventana_contexto"] = self._nueva_ventana()
+        return v
+
+    def _nueva_ventana(self, ruta=None):
+        """ruta: datos/contexto.json para que la conversación sobreviva al cierre (None: solo en memoria)."""
+        acciones = getattr(type(self), "ACCIONES", {}) or {}
+        return VentanaContexto(capacidad=getattr(configuracion, "CONTEXTO_CAPACIDAD", 6000),
+                               aviso=getattr(configuracion, "CONTEXTO_AVISO", 0.8),
+                               conservar=getattr(configuracion, "CONTEXTO_CONSERVAR", 6),
+                               describir=lambda intencion: acciones.get(intencion), ruta=ruta)
+
+    @property
+    def contexto(self):
+        """Los turnos presentes como siempre: [{"rol", "contenido", "momento"}, …]."""
+        return self.ventana_contexto.como_lista()
+
+    @contexto.setter
+    def contexto(self, turnos):
+        self.ventana_contexto.reemplazar(turnos)
+
+    def agregar_contexto(self, rol, contenido):
+        """Lo dicho entra en la ventana de contexto. Como en Claude, nada caduca por tiempo: solo se resume al llenarse
+        o al limpiar el chat (y lo resumido queda en el archivo de la conversación)."""
+        self.ventana_contexto.agregar(rol, contenido)
+
+    def compactar_contexto(self):
+        """«Limpia el chat»: lo anterior queda resumido y se conservan los últimos turnos (la conversación sigue)."""
+        return self.ventana_contexto.compactar()
+
+    @staticmethod
+    def _en_corto_plazo(elemento, ahora, minutos):
+        try:
+            return (ahora - datetime.fromisoformat(elemento.get("momento", ""))).total_seconds() <= minutos * 60
+        except (ValueError, TypeError, AttributeError):
+            return True
+
+    def olvidar_contexto(self):
+        """Empezar de cero: borra la conversación reciente y su resumen. La memoria a largo plazo no se toca."""
+        self.ventana_contexto.olvidar()
+        self.__dict__.pop("hilo_conversacion", None)
+        self.ultima_entrada = self.ultima_respuesta = self.ultima_intencion = None
+        self.ultimo_tema = self.ultima_accion = self.ultima_entidad = None
+        self._ultima_desconocida = None
+        self.__dict__.pop("contexto_ordenes", None)

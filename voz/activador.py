@@ -32,6 +32,8 @@ class Activador:
     VENTANA_REPETICION = 25.0           # s: "frase ignorada -> la repite con miller"
     SIMILITUD_ORDEN_REPETIDA = 0.60
     MAX_APRENDIDAS = 40
+    # Muletillas que pueden ir delante del nombre: «oye Miller, pon música».
+    MULETILLAS = {"oye", "oiga", "ey", "hey", "eh", "e", "a", "ah", "ok", "okey", "hola", "bueno", "pues", "este"}
     # Palabras corrientes que jamás se aprenden como nombre.
     PALABRAS_PROHIBIDAS = {
         "mi", "mis", "me", "mil", "miles de", "mire", "mira", "miren", "mirar", "milla", "millas", "mejor",
@@ -39,9 +41,23 @@ class Activador:
         "mi el", "mi le", "mi la", "el", "la", "le", "lee", "leer", "ella", "ellos", "ella le", "dile", "dime",
         "mil veces", "mil gracias", "milo", "mila", "mili", "mal", "muy", "mucho", "miercoles",
     }
+    # De las prohibidas, las que casi nadie dice al empezar una frase: valen SI detrás viene una orden clara.
+    # («mira», «mil» o «mi» se quedan fuera: se usan a todas horas y activarían a MILLER en una charla cualquiera.)
+    RESCATABLES = {"mila", "mili", "milo", "milla", "millas", "mi la", "mi le", "mire"}
+    # Palabras que nunca son el nombre mal oído: son parte de la frase o de la propia orden («sube el volumen»).
+    NUNCA_NOMBRE = {
+        "el", "la", "lo", "los", "las", "le", "les", "un", "una", "unos", "unas", "y", "o", "u", "de", "del", "al",
+        "en", "con", "por", "para", "sin", "que", "cual", "como", "cuando", "donde", "quien", "cuanto", "yo", "tu", "te",
+        "se", "si", "no", "ya", "mi", "mis", "me", "su", "sus", "es", "esta", "esto", "eso", "ese", "esa", "dime",
+        "dile", "dame", "sube", "subele", "baja", "bajale", "pon", "ponme", "ponle", "pasa", "salta", "quita", "sigue",
+        "pausa", "para", "deten", "reanuda", "continua", "silencia", "silencio", "otra", "otro", "siguiente",
+        "anterior", "mas", "menos", "muy", "volumen", "musica", "cancion",
+    }
+    MAX_PALABRAS_ORDEN_RESCATE = 6      # una orden precisa es corta; una charla larga no rescata el nombre
     def __init__(self, palabra="miller", ruta_aprendizaje=None, aprender=True,
-                 confirmaciones=None, al_aprender=None):
+                 confirmaciones=None, al_aprender=None, es_orden=None):
         self.palabra = self._normalizar(palabra)
+        self.es_orden = es_orden                # callable(texto) -> True si es una orden clara (la pone principal.py)
         self.aprender_activo = bool(aprender)
         if confirmaciones:
             self.CONFIRMACIONES_NECESARIAS = max(1, int(confirmaciones))
@@ -65,7 +81,14 @@ class Activador:
             "mi ller",
             "mi ler",
             "mi leer",
-            # OTRAS FORMAS FRECUENTES
+            # OTRAS FORMAS FRECUENTES (cómo escribe el reconocedor «Miller» cuando lo oye mal)
+            "miyer",
+            "mi yer",
+            "mayer",
+            "meyer",
+            "mailer",
+            "millers",
+            "mille",
             "miler",
             "miller",
             "miles",
@@ -74,6 +97,14 @@ class Activador:
             "mi ler",
             "mi leer",
             "mi ller",
+            # OÍDO DE LEJOS O BAJITO: el reconocedor se come la erre o la ele final. Aquí solo van formas que no son
+            # palabras corrientes; las que sí lo son («mila», «mile») solo valen con una orden detrás (_rescate_por_orden).
+            "miye",
+            "mi ye",
+            "millet",
+            "mijer",
+            "mi jer",
+            "nmiller",
         }
         # Normalizar variaciones.
         self.variaciones = {self._normalizar(variante) for variante in variaciones}
@@ -153,13 +184,58 @@ class Activador:
             candidato = " ".join(palabras[:longitud])
             candidatos.append(candidato)
         return candidatos
+    def _comparte_vocal(self, texto):
+        """Lo oído en lugar del nombre tiene al menos una vocal del nombre («mira», «vida» sí; «hola», «ojo» no)."""
+        return bool(set(self._unir_palabras(texto)) & set(self._unir_palabras(self.palabra)) & set("aeiou"))
+
+    def _rescate_por_orden(self, palabras):
+        """El nombre se oyó mal, pero lo que sigue es una orden precisa («mira, sube el volumen»): se atiende.
+        Condiciones: lo que se oyó en lugar del nombre tiene al menos UNA VOCAL del nombre y no es una palabra de la
+        propia frase («el», «sube», «hola»…); la orden es corta y de las que no tocan nada (las pone principal.py).
+        El reconocedor falla mucho en el nombre, la palabra más floja de la frase; una orden entera bien oída, no."""
+        if not callable(self.es_orden) or len(palabras) < 2:
+            return (False, -1, -1)
+        for longitud in (1, 2):
+            if len(palabras) <= longitud:
+                break
+            candidata = " ".join(palabras[:longitud])
+            trozos = candidata.split()
+            if candidata not in self.RESCATABLES and any(
+                    p in self.NUNCA_NOMBRE or p in self.MULETILLAS for p in trozos):
+                continue
+            if len(self._unir_palabras(candidata)) < 2 or not self._comparte_vocal(candidata):
+                continue
+            resto = " ".join(palabras[longitud:]).strip()
+            if len(resto.split()) > self.MAX_PALABRAS_ORDEN_RESCATE:
+                continue
+            try:
+                if resto and self.es_orden(resto):
+                    print(f"[ACTIVADOR] «{candidata}» se parece a mi nombre y «{resto}» es una orden: la atiendo.")
+                    return (True, 0, longitud)
+            except Exception:
+                return (False, -1, -1)
+        return (False, -1, -1)
+
     def _buscar_activacion(self, texto):
+        """(encontrada, inicio, fin): el nombre al principio de la frase, o tras una muletilla («oye Miller…»)."""
         texto = self._normalizar(texto)
         if not texto:
             return (False, -1, -1)
         palabras = texto.split()
         if not palabras:
             return (False, -1, -1)
+        encontrada, _, fin = self._buscar_al_principio(palabras)
+        if encontrada:
+            return (True, 0, fin)
+        if len(palabras) > 1 and palabras[0] in self.MULETILLAS:
+            encontrada, _, fin = self._buscar_al_principio(palabras[1:])
+            if encontrada:
+                return (True, 1, fin + 1)
+            encontrada, _, fin = self._rescate_por_orden(palabras[1:])
+            if encontrada:
+                return (True, 1, fin + 1)
+        return self._rescate_por_orden(palabras)
+    def _buscar_al_principio(self, palabras):
         candidatos = (self._obtener_candidatos_iniciales(palabras))
         for longitud in range(min(self.MAX_PALABRAS_ACTIVACION, len(palabras)), 0, -1):
             candidato = " ".join(palabras[:longitud])
@@ -316,7 +392,8 @@ class Activador:
         """Frase aceptada: refuerza la variante usada y comprueba si la frase anterior era una repetición."""
         if not self.aprender_activo:
             return
-        usada = " ".join(palabras[:fin])
+        inicio = 1 if fin > 1 and palabras[0] in self.MULETILLAS and not self._es_variacion_exacta(palabras[0]) else 0
+        usada = " ".join(palabras[inicio:fin])
         if usada in self.conocimiento["aprendidas"]:
             self.conocimiento["aprendidas"][usada]["usos"] = self.conocimiento["aprendidas"][usada].get("usos", 0) + 1
             self._guardar_aprendizaje()
@@ -333,8 +410,6 @@ class Activador:
         self.activado = True
     def desactivar(self):
         self.activado = False
-    def esta_en_modo_activo(self):
-        return self.activado
     def procesar(self, texto):
         texto = self._normalizar(texto)
         if not texto:

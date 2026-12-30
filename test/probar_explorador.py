@@ -14,8 +14,6 @@ os.environ["MILLER_DIR_SEGURIDAD"] = str(TEMPORAL / "seguridad")
 from utilidades import explorador_archivos as ex  # noqa: E402
 
 fallos = 0
-PRO, NINOS = {"pro"}, {"boy"}
-AMBAS = {"pro", "boy"}
 
 
 def comprobar(nombre, condicion, detalle=""):
@@ -46,41 +44,36 @@ fuera.write_text("no es de MILLER")
 ahora = datetime(2026, 11, 8, 20, 40, 5)
 os.utime(base / "LEEME.txt", (ahora.timestamp(), ahora.timestamp()))
 
-print("1. Raíz de MILLER: dos discos, C: bloqueado sin las dos llaves")
-discos = ex.unidades(base, set())
+print("1. Raíz de MILLER: dos discos, sin llaves: todo está disponible")
+discos = ex.unidades(base)
 comprobar("hay exactamente dos discos", [d["nombre"] for d in discos] == ["Disco local (C:)", "Archivos de MILLER"])
-comprobar("sin llaves, C: aparece bloqueado", discos[0]["bloqueada"] is True)
+comprobar("C: nunca va bloqueado", discos[0]["bloqueada"] is False)
 comprobar("Archivos de MILLER nunca va bloqueado", discos[1]["bloqueada"] is False)
-comprobar("con PRO sola, C: sigue bloqueado", ex.unidades(base, PRO)[0]["bloqueada"] is True)
-comprobar("con NIÑOS sola, C: sigue bloqueado", ex.unidades(base, NINOS)[0]["bloqueada"] is True)
-comprobar("con PRO y NIÑOS, C: se abre", ex.unidades(base, AMBAS)[0]["bloqueada"] is False)
 comprobar("la raíz de C: es la carpeta de MILLER", discos[0]["ruta"] == base.resolve())
 comprobar("la raíz de Archivos de MILLER es audios", discos[1]["ruta"] == (base / "audios").resolve())
 
-print("2. Contenido de C: (solo con las dos llaves)")
-c_sin = [e["nombre"] for e in ex.listar(base, base, set())]
-comprobar("sin llaves, C: no lista nada", c_sin == [], str(c_sin))
-c = [e["nombre"] for e in ex.listar(base, base, AMBAS)]
+print("2. Contenido de C:")
+c = [e["nombre"] for e in ex.listar(base, base)]
 comprobar("C: trae programa, modelos y datos", {"cerebro", "datos", "modelos", "descarga.exe", "LEEME.txt"} <= set(c), str(c))
 comprobar("C: no trae audios (van en Archivos de MILLER)", "audios" not in c, str(c))
 comprobar("carpetas primero", c.index("cerebro") < c.index("LEEME.txt"), str(c))
-arch = [e["nombre"] for e in ex.listar(base / "audios", base, set())]
-comprobar("Archivos de MILLER se ve sin llaves y muestra sus secciones", {"rock", "Biblioteca musical", "Documentos", "Vídeos"} == set(arch), str(arch))
+arch = [e["nombre"] for e in ex.listar(base / "audios", base)]
+comprobar("Archivos de MILLER muestra sus secciones", {"rock", "Biblioteca musical", "Documentos", "Vídeos"} == set(arch), str(arch))
 
 print("3. Datos y seguridad")
 comprobar("datos\\seguridad está protegida", ex.protegida(base, base / "datos" / "seguridad"))
 comprobar("sus archivos también", ex.protegida(base, base / "datos" / "seguridad" / "acceso.json"))
 comprobar("datos entero no está protegido (sólo solo lectura)", not ex.protegida(base, base / "datos"))
-mem = next(e for e in ex.listar(base / "datos", base, AMBAS) if e["nombre"] == "memoria.json")
+mem = next(e for e in ex.listar(base / "datos", base) if e["nombre"] == "memoria.json")
 comprobar("memoria.json sale como solo lectura", mem["solo_lectura"] is True)
-seg = next(e for e in ex.listar(base / "datos", base, AMBAS) if e["nombre"] == "seguridad")
+seg = next(e for e in ex.listar(base / "datos", base) if e["nombre"] == "seguridad")
 comprobar("seguridad sale como protegida", seg["protegida"] is True)
 
 print("4. Precisión: tamaños, fechas y tipos")
-mp3 = next(e for e in ex.listar(base / "audios" / "Biblioteca musical", base, set()) if e["nombre"] == "tema.mp3")
+mp3 = next(e for e in ex.listar(base / "audios" / "Biblioteca musical", base) if e["nombre"] == "tema.mp3")
 comprobar("tamaño exacto en bytes", mp3["tamano"] == 2048, str(mp3["tamano"]))
 comprobar("tipo del archivo", mp3["tipo"] == "Archivo MP3", mp3["tipo"])
-comprobar("las carpetas no tienen tamaño", next(e for e in ex.listar(base / "audios", base, set())
+comprobar("las carpetas no tienen tamaño", next(e for e in ex.listar(base / "audios", base)
                                                if e["nombre"] == "rock")["tamano"] is None)
 comprobar("tamaño exacto con separadores", ex.tamano_exacto(1234567) == "1 234 567 bytes", ex.tamano_exacto(1234567))
 comprobar("tamaño legible", ex.tamano_legible(2048) == "2,0 KB" and ex.tamano_legible(5 * 1024 ** 2) == "5,0 MB")
@@ -91,8 +84,8 @@ comprobar("medianoche es 12 a. m.", ex.fecha_legible(datetime(2026, 11, 8, 0, 5)
 comprobar("mediodía es 12 p. m.", ex.fecha_legible(datetime(2026, 11, 8, 12, 0).timestamp())
           == "08/11/2026 12:00 p. m.")
 comprobar("resumen con singular y plural",
-          "1 archivo · 2,0 KB" in ex.resumen(ex.listar(base / "audios" / "Biblioteca musical", base, set())),
-          ex.resumen(ex.listar(base / "audios" / "Biblioteca musical", base, set())))
+          "1 archivo · 2,0 KB" in ex.resumen(ex.listar(base / "audios" / "Biblioteca musical", base)),
+          ex.resumen(ex.listar(base / "audios" / "Biblioteca musical", base)))
 medida = ex.medir_carpeta(base / "modelos")
 comprobar("medir carpeta: archivos y carpetas exactos", medida["archivos"] == 2 and medida["carpetas"] == 1,
           str(medida))
@@ -127,45 +120,40 @@ ok, _ = ex.ruta_desde_texto(base, "zz")
 comprobar("algo que no es una ruta se rechaza", not ok)
 
 print("6. Abrir")
-ok, motivo = ex.abrir_permitido(base, base / "audios" / "tema.mp3", set())
-comprobar("una canción sin llaves sí se abre", ok, motivo)
-ok, motivo = ex.abrir_permitido(base, base / "cerebro" / "cerebro.py", set())
-comprobar("un archivo de C: sin llaves no se abre", not ok, motivo)
-ok, motivo = ex.abrir_permitido(base, base / "cerebro" / "cerebro.py", AMBAS)
-comprobar("un archivo de C: con las dos llaves sí se abre", ok, motivo)
-ok, motivo = ex.abrir_permitido(base, base / "descarga.exe", AMBAS)
+ok, motivo = ex.abrir_permitido(base, base / "audios" / "tema.mp3")
+comprobar("una canción se abre", ok, motivo)
+ok, motivo = ex.abrir_permitido(base, base / "cerebro" / "cerebro.py")
+comprobar("un archivo de C: se abre", ok, motivo)
+ok, motivo = ex.abrir_permitido(base, base / "descarga.exe")
 comprobar("un programa no se abre", not ok, motivo)
-ok, motivo = ex.abrir_permitido(base, base / "datos" / "seguridad" / "acceso.json", AMBAS)
+ok, motivo = ex.abrir_permitido(base, base / "datos" / "seguridad" / "acceso.json")
 comprobar("datos\\seguridad no se abre", not ok, motivo)
-ok, motivo = ex.abrir_permitido(base, fuera, AMBAS)
+ok, motivo = ex.abrir_permitido(base, fuera)
 comprobar("nada fuera de MILLER se abre", not ok, motivo)
 
-print("7. Qué se puede modificar (solo con PRO)")
-comprobar("sin PRO no se modifica una canción", not ex.modificable(base, base / "audios" / "tema.mp3", NINOS)[0])
-comprobar("con PRO sí se modifica una canción", ex.modificable(base, base / "audios" / "tema.mp3", PRO)[0])
-comprobar("C: sin las dos llaves no se modifica", not ex.modificable(base, base / "cerebro", PRO)[0])
-comprobar("C: con las dos llaves y PRO sí se modifica", ex.modificable(base, base / "cerebro" / "cerebro.py", AMBAS)[0])
-comprobar("la raíz de C: no se renombra ni borra", not ex.modificable(base, base, AMBAS)[0])
-comprobar("la raíz de Archivos no se renombra ni borra", not ex.modificable(base, base / "audios", PRO)[0])
-comprobar("datos no se toca ni con las llaves", not ex.modificable(base, base / "datos", AMBAS)[0])
-comprobar("datos\\memoria.json no se toca", not ex.modificable(base, base / "datos" / "memoria.json", AMBAS)[0])
-comprobar("nada fuera de MILLER se toca", not ex.modificable(base, fuera, AMBAS)[0])
-comprobar("crear en Archivos con PRO", ex.puede_crear_en(base, base / "audios", PRO)[0])
-comprobar("crear en Archivos sin PRO no", not ex.puede_crear_en(base, base / "audios", NINOS)[0])
-comprobar("crear en datos no", not ex.puede_crear_en(base, base / "datos", AMBAS)[0])
-comprobar("crear dentro de un archivo no", not ex.puede_crear_en(base, base / "LEEME.txt", AMBAS)[0])
-comprobar("se puede crear en la raíz de C: con las dos llaves y PRO", ex.puede_crear_en(base, base, AMBAS)[0])
+print("7. Qué se puede modificar")
+comprobar("una canción se modifica", ex.modificable(base, base / "audios" / "tema.mp3")[0])
+comprobar("un archivo de C: se modifica", ex.modificable(base, base / "cerebro" / "cerebro.py")[0])
+comprobar("la raíz de C: no se renombra ni borra", not ex.modificable(base, base)[0])
+comprobar("la raíz de Archivos no se renombra ni borra", not ex.modificable(base, base / "audios")[0])
+comprobar("datos no se toca", not ex.modificable(base, base / "datos")[0])
+comprobar("datos\\memoria.json no se toca", not ex.modificable(base, base / "datos" / "memoria.json")[0])
+comprobar("nada fuera de MILLER se toca", not ex.modificable(base, fuera)[0])
+comprobar("crear en Archivos", ex.puede_crear_en(base, base / "audios")[0])
+comprobar("crear en datos no", not ex.puede_crear_en(base, base / "datos")[0])
+comprobar("crear dentro de un archivo no", not ex.puede_crear_en(base, base / "LEEME.txt")[0])
+comprobar("crear en la raíz de C:", ex.puede_crear_en(base, base)[0])
 comprobar("nombre de nueva carpeta libre", ex.nombre_nueva_carpeta(base / "audios") == "Nueva carpeta")
 (base / "audios" / "Nueva carpeta").mkdir()
 comprobar("nombre de nueva carpeta con número si ya existe",
           ex.nombre_nueva_carpeta(base / "audios") == "Nueva carpeta (2)")
 
 print("8. Copiar y cortar")
-comprobar("se puede copiar una canción sin llave", ex.copiable(base, base / "audios" / "tema.mp3", set())[0])
-comprobar("no se copia la raíz de un disco", not ex.copiable(base, base / "audios", AMBAS)[0])
-comprobar("no se copia datos", not ex.copiable(base, base / "datos" / "memoria.json", AMBAS)[0])
-comprobar("no se copia datos\\seguridad", not ex.copiable(base, base / "datos" / "seguridad", AMBAS)[0])
-comprobar("de C: sin llaves no se copia", not ex.copiable(base, base / "cerebro", set())[0])
+comprobar("se puede copiar una canción", ex.copiable(base, base / "audios" / "tema.mp3")[0])
+comprobar("se puede copiar un archivo de C:", ex.copiable(base, base / "cerebro" / "cerebro.py")[0])
+comprobar("no se copia la raíz de un disco", not ex.copiable(base, base / "audios")[0])
+comprobar("no se copia datos", not ex.copiable(base, base / "datos" / "memoria.json")[0])
+comprobar("no se copia datos\\seguridad", not ex.copiable(base, base / "datos" / "seguridad")[0])
 comprobar("nombre de copia", ex.nombre_copia(base / "audios", "tema.mp3") == "tema - copia.mp3")
 (base / "audios" / "tema - copia.mp3").write_bytes(b"")
 comprobar("nombre de copia con número si ya existe",
@@ -192,7 +180,7 @@ comprobar("el nombre lleva la fecha y la hora", destino.name == "20261108-204005
 comprobar("la papelera queda dentro de MILLER", ex.dentro_de(base, destino))
 
 print("12. Ordenar y buscar")
-entradas = ex.listar(base, base, AMBAS)
+entradas = ex.listar(base, base)
 asc = [e["nombre"] for e in ex.ordenar(entradas, "nombre", False)]
 comprobar("las carpetas van primero al ordenar por nombre", asc[:3] == ["cerebro", "datos", "modelos"], str(asc))
 por_tipo = [e["tipo"] for e in ex.ordenar(entradas, "tipo", False) if not e["carpeta"]]
@@ -203,8 +191,8 @@ comprobar("buscar algo que no existe no muestra nada", ex.filtrar(entradas, "zzz
 print("13. Enlaces simbólicos: se omiten")
 try:
     (base / "enlace").symlink_to(fuera)
-    comprobar("un enlace a fuera no aparece", "enlace" not in [e["nombre"] for e in ex.listar(base, base, AMBAS)])
-    comprobar("un enlace no se copia", not ex.copiable(base, base / "enlace", AMBAS)[0])
+    comprobar("un enlace a fuera no aparece", "enlace" not in [e["nombre"] for e in ex.listar(base, base)])
+    comprobar("un enlace no se copia", not ex.copiable(base, base / "enlace")[0])
 except (OSError, NotImplementedError):
     print("  (omitido: este sistema no permite crear enlaces)")
 
@@ -217,24 +205,24 @@ comprobar("un nombre que no es sección no se abre", not ex.navegable(base, base
 (base / "audios" / "peli.mp4").write_bytes(b"v" * 500)
 (base / "audios" / "guia.pdf").write_bytes(b"p" * 400)
 (base / "audios" / "dibujo.jpg").write_bytes(b"j" * 300)
-raiz_nombres = [e["nombre"] for e in ex.listar(base / "audios", base, set())]
+raiz_nombres = [e["nombre"] for e in ex.listar(base / "audios", base)]
 comprobar("la raíz muestra las tres secciones", {"Biblioteca musical", "Documentos", "Vídeos"} <= set(raiz_nombres), str(raiz_nombres))
 comprobar("la raíz no muestra archivos sueltos", "tema.mp3" not in raiz_nombres, str(raiz_nombres))
 comprobar("Otros archivos aparece si hay algo que no encaja", "Otros archivos" in raiz_nombres)
-musica = [e["nombre"] for e in ex.listar(seccion, base, set())]
+musica = [e["nombre"] for e in ex.listar(seccion, base)]
 comprobar("Biblioteca musical solo tiene audio", musica == ["tema - copia.mp3", "tema.mp3"], str(musica))
-docs = [e["nombre"] for e in ex.listar(base / "audios" / "Documentos", base, set())]
+docs = [e["nombre"] for e in ex.listar(base / "audios" / "Documentos", base)]
 comprobar("Documentos solo tiene documentos", docs == ["guia.pdf"], str(docs))
-videos = [e["nombre"] for e in ex.listar(base / "audios" / "Vídeos", base, set())]
+videos = [e["nombre"] for e in ex.listar(base / "audios" / "Vídeos", base)]
 comprobar("Vídeos solo tiene vídeos", videos == ["peli.mp4"], str(videos))
-otros = [e["nombre"] for e in ex.listar(base / "audios" / "Otros archivos", base, set())]
+otros = [e["nombre"] for e in ex.listar(base / "audios" / "Otros archivos", base)]
 comprobar("Otros archivos tiene lo que no encaja", otros == ["dibujo.jpg"], str(otros))
-ruta_real = next(e["ruta"] for e in ex.listar(seccion, base, set()) if e["nombre"] == "tema.mp3")
+ruta_real = next(e["ruta"] for e in ex.listar(seccion, base) if e["nombre"] == "tema.mp3")
 comprobar("un archivo de una sección conserva su ruta real", Path(ruta_real).resolve() == (base / "audios" / "tema.mp3").resolve(), str(ruta_real))
-comprobar("la sección no se renombra ni se borra", not ex.modificable(base, seccion, PRO)[0])
-comprobar("la sección no se copia", not ex.copiable(base, seccion, AMBAS)[0])
-comprobar("no se crea ni se pega dentro de una sección", not ex.puede_crear_en(base, seccion, PRO)[0])
-comprobar("el archivo de dentro sí se renombra con PRO", ex.modificable(base, ruta_real, PRO)[0])
+comprobar("la sección no se renombra ni se borra", not ex.modificable(base, seccion)[0])
+comprobar("la sección no se copia", not ex.copiable(base, seccion)[0])
+comprobar("no se crea ni se pega dentro de una sección", not ex.puede_crear_en(base, seccion)[0])
+comprobar("el archivo de dentro sí se renombra", ex.modificable(base, ruta_real)[0])
 comprobar("la dirección de una sección", ex.direccion(base, seccion) == "Archivos de MILLER\\Biblioteca musical", ex.direccion(base, seccion))
 comprobar("subir desde una sección vuelve a Archivos de MILLER", ex.subir(base, seccion) == (base / "audios").resolve())
 medida_seccion = ex.medir_carpeta(seccion, base)

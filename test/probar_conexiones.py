@@ -14,7 +14,7 @@ os.environ["MILLER_DIR_SEGURIDAD"] = str(TEMPORAL / "seguridad")
 import configuracion  # noqa: E402
 configuracion.RUTA_DATOS = TEMPORAL / "datos"
 configuracion.RUTA_BASE = TEMPORAL / "miller"
-from cerebro.conexiones import Conexiones  # noqa: E402
+from cerebro.memoria import Conexiones  # noqa: E402  (antes cerebro/conexiones.py)
 from cerebro.memoria import Memoria  # noqa: E402
 
 fallos = 0

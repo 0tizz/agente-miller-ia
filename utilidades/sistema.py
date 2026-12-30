@@ -4,6 +4,7 @@ import platform
 import subprocess
 import webbrowser
 from utilidades import seguridad
+from utilidades.texto import sin_tildes
 
 
 def _ruta_datos():
@@ -17,8 +18,8 @@ import json
 import re
 import threading
 import time
-import unicodedata
 from difflib import SequenceMatcher
+from utilidades import plataforma
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # Nombre hablado -> lo que se busca en el catálogo (o un ejecutable / URI directo).
 ALIAS_PROGRAMAS = {
@@ -37,10 +38,16 @@ ALIAS_PROGRAMAS = {
 _EXCLUIR = re.compile(r"uninstall|desinstal|readme|leeme|help|ayuda|manual|license|licencia|website|sitio web|"
                       r"documentation|documentacion|release notes|changelog", re.I)
 
+def abrir_con_su_programa(ruta):
+    """Abre un archivo o carpeta con el programa predeterminado del sistema (Windows, Linux o macOS)."""
+    if Path(str(ruta)).is_file() and seguridad.archivo_peligroso(ruta):      # segunda barrera, por si alguien la salta
+        raise PermissionError(f"por seguridad no se abre {Path(str(ruta)).name}: es un programa o un script")
+    if not plataforma.abrir(ruta):
+        raise OSError(f"no hay un programa para abrir {ruta}")
+
+
 def _norma(texto):
-    texto = unicodedata.normalize("NFD", str(texto or "").lower())
-    texto = "".join(c for c in texto if unicodedata.category(c) != "Mn")
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#. ]+", " ", texto)).strip()
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#. ]+", " ", sin_tildes(texto))).strip()
 
 class CatalogoAplicaciones:
     """Índice de TODOS los programas del equipo Windows: menú Inicio, escritorio, apps de la Tienda y App Paths."""
@@ -59,14 +66,14 @@ class CatalogoAplicaciones:
         except (OSError, ValueError, TypeError, AttributeError):
             self.entradas, self._fecha = [], 0.0
     def indexar_en_segundo_plano(self):
-        if os.name != "nt" or (self._hilo and self._hilo.is_alive()):
+        if not plataforma.ES_WINDOWS or (self._hilo and self._hilo.is_alive()):
             return
         if self.entradas and time.time() - self._fecha < self.VIGENCIA:
             return
         self._hilo = threading.Thread(target=self.indexar, daemon=True, name="MILLER-IndiceProgramas")
         self._hilo.start()
     def indexar(self):
-        if os.name != "nt":
+        if not plataforma.ES_WINDOWS:
             return 0
         entradas, vistos = [], set()
         def agregar(nombre, objetivo, tipo):
@@ -168,7 +175,7 @@ class CatalogoAplicaciones:
         return True
     def abrir(self, nombre):
         """(True, nombre_mostrado) si lo abrió; (False, motivo)."""
-        if os.name != "nt":
+        if not plataforma.ES_WINDOWS:
             return False, "solo disponible en Windows"
         entrada = self.buscar(nombre)
         if entrada is None and (not self.entradas or time.time() - self._fecha > 600):
@@ -186,8 +193,8 @@ class CatalogoAplicaciones:
 class Sistema:
     """Controlador de las funciones del sistema operativo."""
     def __init__(self):
-        self.sistema_operativo = platform.system()
-        self.nombre_sistema = platform.platform()
+        self.sistema_operativo = plataforma.SISTEMA
+        self.nombre_sistema = plataforma.nombre_legible()
         self.procesador = platform.processor()
         self.programas = CatalogoAplicaciones()
         self.programas.indexar_en_segundo_plano()
@@ -212,7 +219,7 @@ class Sistema:
     def cerrar_aplicacion(self, aplicacion):
         """Cierra un programa abierto por su nombre. Devuelve (ok, nombre_o_motivo)."""
         consulta = _norma(aplicacion)
-        if not consulta or os.name != "nt":
+        if not consulta or not plataforma.ES_WINDOWS:
             return False, "no disponible"
         objetivo = ALIAS_PROGRAMAS.get(consulta, consulta)
         proceso = Path(objetivo).stem if objetivo.endswith(".exe") else _norma(objetivo).replace(" ", "")
@@ -253,25 +260,10 @@ class Sistema:
                 return False
             if not ruta.is_dir():
                 return False
-            os.startfile(str(ruta))
+            abrir_con_su_programa(ruta)
             return True
         except Exception as error:
             print(f"[SISTEMA] Error abriendo carpeta: " f"{error}")
-            return False
-    def abrir_ruta(self, ruta):
-        if not ruta:
-            return False
-        try:
-            ruta = Path(ruta).expanduser()
-            if not ruta.exists():
-                return False
-            if seguridad.archivo_peligroso(ruta):
-                seguridad.alerta(f"Apertura bloqueada de un programa o script: {ruta.name}")
-                return False
-            os.startfile(str(ruta))
-            return True
-        except Exception as error:
-            print(f"[SISTEMA] Error abriendo ruta: " f"{error}")
             return False
     def obtener_estado(self):
         try:
@@ -317,15 +309,3 @@ class Sistema:
             return (f"{memoria_gb:.2f} GB disponibles")
         except Exception:
             return "No disponible"
-    def obtener_nombre_equipo(self):
-        try:
-            return platform.node()
-        except Exception:
-            return "Equipo desconocido"
-    def obtener_directorio_actual(self):
-        try:
-            return str(Path.cwd())
-        except Exception:
-            return ""
-    def es_windows(self):
-        return (self.sistema_operativo == "Windows")

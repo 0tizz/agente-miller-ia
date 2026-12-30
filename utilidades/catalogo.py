@@ -1,52 +1,66 @@
-"""MILLER · Catálogo de comandos por versión (FREE, NIÑOS = BOY, PRO).
+"""MILLER · Catálogo de comandos.
 
-Cada ejemplo es una frase que MILLER entiende. «listado(modo)» dice los comandos de la versión que tiene puesta
-y nombra algunos de la versión superior, para que el usuario sepa qué desbloquea cada llave.
+Cada ejemplo es una frase que MILLER entiende. Todos los comandos están siempre disponibles.
 La validez de los ejemplos la comprueba test/probar_catalogo.py contra la detección de intenciones.
 """
 
-FREE = (
+COMANDOS = (
     ("pon música", "reproduce la biblioteca"),
     ("siguiente canción", "pasa a la siguiente"),
+    ("hablemos", "modo llamada: le habla sin decir «Miller» hasta «fin de la llamada» o un rato sin órdenes"),
+    ("fin de la llamada", "termina el modo llamada"),
     ("sube el volumen", "cambia el volumen con fundido"),
     ("qué hora es", "hora en formato de 12 horas"),
     ("calcula 25 por 4", "operaciones sencillas"),
+    ("resuelve 2x más 3 igual a 11", "resuelve problemas: ecuaciones, regla de tres, unidades, porcentajes y promedios"),
+    ("cuántos metros son 3 kilómetros", "convierte unidades"),
+    ("cuéntame una adivinanza", "juego de adivinanzas: espera su respuesta, da pistas y pregunta si se rinde"),
+    ("qué sistema operativo tengo", "el sistema operativo del equipo"),
+    ("en qué idioma te hablo", "detecta el idioma; entiende órdenes comunes en inglés"),
     ("pon una alarma para las 7", "alarmas"),
     ("estado de la batería", "batería del equipo"),
     ("quita de la cola la canción 2", "quita de la cola por número o por nombre"),
     ("limpia la cola", "vacía la cola de reproducción"),
-    ("limpiar terminal", "borra el texto y la conversación reciente de la terminal"),
+    ("limpia el chat", "borra la conversación del chat y lo reciente de la charla"),
     ("qué sabes de ti", "lo que MILLER sabe de sí mismo"),
     ("conexiones de gatos", "qué recuerdos se relacionan con un tema"),
-    ("qué modo tengo", "versión y espacio disponible"),
-)
-
-BOY = (
     ("qué has olvidado", "recuerdos archivados"),
     ("resume la memoria a largo plazo", "cuántos recuerdos guarda"),
     ("busca en internet cómo hacer pan", "consulta a internet"),
     ("abre la carpeta descargas", "carpetas del equipo"),
     ("qué hay en la papelera", "lo que está en la papelera"),
     ("novedades", "lo que MILLER tiene que contarle"),
-)
-
-PRO = (
     ("pon música y sube el volumen", "varios comandos en una frase"),
     ("estado del supervisor", "el supervisor de la biblioteca"),
     ("revisa la biblioteca", "revisión de la biblioteca"),
     ("repara la biblioteca", "reparación de la biblioteca"),
+    ("ordena los nombres de las canciones", "los deja como Artista - Canción"),
+    ("deshaz los nombres de las canciones", "devuelve los de antes"),
+    ("rescata mis canciones", "devuelve a la biblioteca las que solo quedan en la cuarentena"),
+    ("háblame de ti", "quién es MILLER, su yo"),
+    ("qué necesitas", "cómo está y qué le falta"),
+    ("en qué piensas", "lo que tiene en la cabeza"),
+    ("me gusta esta canción", "la marca con el corazón y la pone más"),
+    ("no me gusta esta canción", "la pone mucho menos"),
+    ("qué canciones me gustan", "las que ha marcado"),
+    ("pon las canciones que me gustan", "solo las marcadas"),
+    ("pon tu canción favorita", "la que MILLER elige por su propio gusto"),
+    ("cuál es tu canción favorita", "la suya, según lo que ha vivido oyendo"),
+    ("cuál es mi canción favorita", "la que usted marcó o la que más ha sonado"),
+    ("te gusta esta canción", "su opinión de lo que suena"),
+    ("cuéntame un chiste", "su sentido del humor; «no hagas bromas» lo calla"),
+    ("cómo está tu cuerpo", "su energía y sus sentidos"),
+    ("qué hemos vivido", "los recuerdos propios de MILLER"),
+    ("cuáles son tus límites", "lo que no hace"),
+    ("explica tu trinidad", "cuerpo, mente y yo"),
+    ("exporta tu yo", "guarda su esencia en un archivo para llevarla a otro MILLER"),
+    ("importa tu yo", "carga una esencia guardada (pregunta antes)"),
     ("sella el código", "sellado del código"),
 )
 
-NOMBRE = {"free": "FREE", "boy": "NIÑOS", "pro": "PRO"}
-
-
-def _frases(lista):
-    return " · ".join(frase for frase, _ in lista)
-
 
 class Respuesta(str):
-    """Texto para la terminal que además trae lo que MILLER dice en voz alta (atributo «voz»)."""
+    """Texto para el chat que además trae lo que MILLER dice en voz alta (atributo «voz»)."""
 
     def __new__(cls, texto, voz=None):
         obj = super().__new__(cls, texto)
@@ -54,38 +68,14 @@ class Respuesta(str):
         return obj
 
 
-VOZ_COMANDOS = "Comandos disponibles en terminal."
+VOZ_COMANDOS = "Los comandos están en el chat."
 
 
-def listado_completo(modo):
-    """Todos los comandos, agrupados por versión; la versión que tiene puesta va primero y marcada.
-    En voz solo se dice que están en la terminal."""
-    modo = modo if modo in NOMBRE else "free"
-    grupos = [("free", "FREE", FREE), ("boy", "NIÑOS", BOY), ("pro", "PRO", PRO)]
-    orden = sorted(grupos, key=lambda g: g[0] != modo)            # la versión actual primero
-    lineas = [f"Comandos de MILLER. Versión actual: {NOMBRE[modo]}."]
-    for clave, nombre, lista in orden:
-        if clave == modo:
-            estado = "activa"
-        elif clave in ("boy", "pro") and ["free", "boy", "pro"].index(clave) > ["free", "boy", "pro"].index(modo):
-            estado = f"con la llave {nombre}"
-        else:
-            estado = "incluida"
-        lineas.append(f"{nombre} ({estado}):")
-        lineas.extend(f"  · {frase} — {descripcion}" for frase, descripcion in lista)
+def listado_completo():
+    """Todos los comandos, en una sola lista. En voz solo se dice que están en el chat."""
+    lineas = ["Comandos de MILLER:"]
+    lineas.extend(f"  · {frase} — {descripcion}" for frase, descripcion in COMANDOS)
     lineas.append("Diga «comandos» de nuevo para verlos; con las flechas ↑ y ↓ repite órdenes anteriores.")
     return Respuesta("\n".join(lineas), voz=VOZ_COMANDOS)
 
 
-def listado(modo):
-    """Texto con los comandos de la versión «modo» y algunos de las superiores."""
-    modo = modo if modo in NOMBRE else "free"
-    if modo == "pro":
-        return (f"Versión PRO, la completa. Comandos de FREE: {_frases(FREE)}. "
-                f"De NIÑOS: {_frases(BOY)}. Exclusivos de PRO: {_frases(PRO)}.")
-    if modo == "boy":
-        return (f"Versión NIÑOS. Comandos: {_frases(FREE)} · {_frases(BOY)}. "
-                f"Con la llave PRO se suman, por ejemplo: {_frases(PRO[:3])}.")
-    return (f"Versión FREE. Comandos: {_frases(FREE)}. "
-            f"Con la llave NIÑOS se suman, por ejemplo: {_frases(BOY[:3])}. "
-            f"Con la llave PRO, además: {_frases(PRO[:3])}.")

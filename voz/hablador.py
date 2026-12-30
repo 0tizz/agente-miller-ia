@@ -1,4 +1,5 @@
 """MILLER · Síntesis de voz: voz neural masculina (Piper, modelos/voces) y SAPI5 de respaldo."""
+import threading
 try:
     import pyttsx3
 except Exception:                          # sin pyttsx3: solo voz neural
@@ -175,19 +176,23 @@ class Hablador:
                     pass
                 del motor
     def _hablar_neural(self, texto):
-        """Voz neural: sintetiza (o reutiliza de la caché) y reproduce con la música atenuada."""
+        """Voz neural: sintetiza (o reutiliza de la caché) y reproduce con la música atenuada. La música empieza a bajar
+        MIENTRAS se sintetiza la voz (antes se esperaba una cosa y luego la otra)."""
+        bajada = None
+        if self.atenuador is not None:
+            bajada = threading.Thread(target=self._atenuar_seguro, daemon=True, name="MILLER-Atenuar")
+            bajada.start()
         try:
             datos = self.neural.sintetizar(texto)
         except Exception as error:
             print(f"[VOZ] Fallo de la voz neural ({error}); se usa la voz de Windows.")
+            if bajada is not None:
+                bajada.join(timeout=2.0)
+                self._restaurar_seguro()
             return False
-        atenuado = False
-        if self.atenuador is not None:
-            try:
-                self.atenuador.atenuar()
-                atenuado = True
-            except Exception as error:
-                print(f"[VOZ] No se pudo atenuar la música: {error}")
+        atenuado = bajada is not None
+        if bajada is not None:
+            bajada.join(timeout=2.0)
         try:
             return self.neural.reproducir(datos, self.volumen_actual())
         finally:
@@ -196,6 +201,18 @@ class Hablador:
                     self.atenuador.restaurar()
                 except Exception as error:
                     print(f"[VOZ] No se pudo restaurar la música: {error}")
+    def _atenuar_seguro(self):
+        try:
+            self.atenuador.atenuar()
+        except Exception as error:
+            print(f"[VOZ] No se pudo atenuar la música: {error}")
+
+    def _restaurar_seguro(self):
+        try:
+            self.atenuador.restaurar()
+        except Exception as error:
+            print(f"[VOZ] No se pudo restaurar la música: {error}")
+
     def detener(self):
         """No mantiene un motor permanente; existe para que principal.py cierre sin errores."""
         return True

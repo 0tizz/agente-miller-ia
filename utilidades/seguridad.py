@@ -13,6 +13,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
+from utilidades import plataforma
 
 try:
     from configuracion import RUTA_BASE as RAIZ          # funciona también en el .exe
@@ -48,12 +49,43 @@ EXTENSIONES_PELIGROSAS = frozenset({
     ".jse", ".wsf", ".wsh", ".msi", ".msp", ".mst", ".scr", ".hta", ".reg", ".cpl", ".msc", ".jar", ".pif", ".lnk",
     ".url", ".sct", ".wsc", ".inf", ".scf", ".dll", ".ocx", ".gadget", ".application", ".appref-ms", ".xbap",
     ".chm", ".library-ms", ".search-ms", ".diagcab", ".msh", ".msh1", ".msh2", ".mshxml", ".msh1xml", ".msh2xml",
-    ".iso", ".img", ".vhd", ".vhdx", ".docm", ".dotm", ".xlsm", ".xltm", ".xlam", ".pptm", ".potm", ".ppam"})
+    ".iso", ".img", ".vhd", ".vhdx", ".docm", ".dotm", ".xlsm", ".xltm", ".xlam", ".pptm", ".potm", ".ppam",
+    # Linux y macOS: scripts, lanzadores, paquetes e instaladores.
+    ".sh", ".bash", ".zsh", ".fish", ".csh", ".ksh", ".run", ".bin", ".appimage", ".desktop", ".deb", ".rpm",
+    ".snap", ".flatpakref", ".elf", ".so", ".ko",
+    ".command", ".tool", ".app", ".pkg", ".dmg", ".mpkg", ".workflow", ".scpt", ".applescript"})
+# En Windows un doble clic EJECUTA estos scripts; en Linux se abren en el editor (salvo con permiso de ejecución o «#!»,
+# que archivo_peligroso() mira aparte).
+EXTENSIONES_PELIGROSAS_WINDOWS = frozenset({".py", ".pyw", ".pyc", ".pl", ".rb", ".php", ".lua", ".tcl"})
+# Lo que nunca se ejecuta aunque tenga permiso de ejecución (en memorias FAT o NTFS, Linux marca todo como ejecutable).
+EXTENSIONES_INOFENSIVAS = frozenset({
+    ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav", ".wma", ".mp4", ".mkv", ".webm", ".avi", ".mov",
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".txt", ".md", ".csv", ".log", ".pdf", ".doc", ".docx",
+    ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".rtf", ".json", ".lrc", ".srt", ".epub"})
 
 
 def archivo_peligroso(ruta):
-    """True si abrir ese archivo ejecutaría código (programa, script, macro o imagen de disco)."""
-    return Path(str(ruta)).suffix.lower() in EXTENSIONES_PELIGROSAS
+    """True si abrir ese archivo ejecutaría código (programa, script, macro, lanzador o imagen de disco).
+    En Linux y macOS también lo es un archivo con permiso de ejecución que no sea claramente música, imagen o documento
+    (un programa sin extensión o un script con «#!»)."""
+    ruta = Path(str(ruta))
+    sufijo = ruta.suffix.lower()
+    if sufijo in EXTENSIONES_PELIGROSAS:
+        return True
+    if plataforma.ES_WINDOWS:
+        return sufijo in EXTENSIONES_PELIGROSAS_WINDOWS
+    if sufijo in EXTENSIONES_INOFENSIVAS:
+        return False
+    try:
+        if ruta.is_file() and os.access(ruta, os.X_OK):
+            return True
+        if ruta.is_file():
+            with ruta.open("rb") as f:
+                cabecera = f.read(4)
+            return cabecera[:2] == b"#!" or cabecera == b"\x7fELF"       # script o programa de Linux
+    except OSError:
+        pass
+    return False
 
 
 def alerta(mensaje):
@@ -101,16 +133,18 @@ def resumen():
 
 
 # ------------------------------------------------------------ integridad del propio programa
-_EXCLUIR_CODIGO = {"__pycache__", "dist", "build", ".git", "datos", "audios", "modelos", "graphify-out", "test"}
+_EXCLUIR_CODIGO = {"__pycache__", ".venv", "venv", "Claude outputs", "dist", "build", ".git", "datos", "audios", "modelos", "graphify-out", "test"}
 
 
 def _huellas_codigo(raiz=None):
     """sha256 de cada .py de MILLER (sin pruebas ni datos)."""
     raiz = Path(raiz or RAIZ)
     huellas = {}
-    for ruta in raiz.rglob("*.py"):
-        if any(p in _EXCLUIR_CODIGO for p in ruta.relative_to(raiz).parts):
-            continue
+    rutas = []
+    for carpeta, subcarpetas, archivos in os.walk(raiz):
+        subcarpetas[:] = [c for c in subcarpetas if c not in _EXCLUIR_CODIGO]     # .venv y datos ni se recorren
+        rutas += [Path(carpeta) / a for a in archivos if a.endswith(".py")]
+    for ruta in rutas:
         try:
             huellas[str(ruta.relative_to(raiz)).replace("\\", "/")] = hashlib.sha256(ruta.read_bytes()).hexdigest()
         except OSError:
@@ -132,8 +166,21 @@ def integridad_codigo(raiz=None):
     if not isinstance(sello, dict) or not isinstance(sello.get("huellas"), dict):
         sellar_codigo(raiz)
         return None
-    actuales, guardadas = _huellas_codigo(raiz), sello["huellas"]
+    actuales = _huellas_codigo(raiz)
+    guardadas = {n: h for n, h in sello["huellas"].items() if not _EXCLUIR_CODIGO & set(n.split("/")[:-1])}
     return [n for n in set(actuales) | set(guardadas) if actuales.get(n) != guardadas.get(n)]
+
+
+def estado_sello(raiz=None):
+    """Para la ventana: {"sellado": fecha o None, "archivos": n, "cambiados": [...], "nuevos": [...], "borrados": [...]}."""
+    sello = leer_json(DIR_SEGURIDAD / "integridad.json", None)
+    actuales = _huellas_codigo(raiz)
+    if not isinstance(sello, dict) or not isinstance(sello.get("huellas"), dict):
+        return {"sellado": None, "archivos": len(actuales), "cambiados": [], "nuevos": [], "borrados": []}
+    guardadas = {n: h for n, h in sello["huellas"].items() if not _EXCLUIR_CODIGO & set(n.split("/")[:-1])}
+    return {"sellado": sello.get("sellado"), "archivos": len(actuales),
+            "cambiados": sorted(n for n in actuales if n in guardadas and actuales[n] != guardadas[n]),
+            "nuevos": sorted(set(actuales) - set(guardadas)), "borrados": sorted(set(guardadas) - set(actuales))}
 
 
 def anexar_log(ruta, linea, maximo=512_000):
@@ -164,33 +211,92 @@ def limpiar_antiguos(dias=30):
     return borrados
 
 
+def _solo_dueno(ruta, carpeta=False):
+    """Linux y macOS: solo su usuario puede leerlo (600) o entrar (700). En Windows no hace nada."""
+    if plataforma.ES_WINDOWS:
+        return
+    try:
+        os.chmod(ruta, 0o700 if carpeta else 0o600)
+    except OSError:
+        pass
+
+
+def _abrir_para_escribir(ruta):
+    """Abre un archivo para escribirlo SIN seguir un enlace simbólico (alguien podría poner uno en su lugar para que
+    MILLER escriba en otro sitio) y, fuera de Windows, legible solo por su usuario."""
+    banderas = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        if os.path.islink(ruta):
+            os.unlink(ruta)                                   # un enlace donde va un archivo de MILLER: fuera
+    except OSError:
+        pass
+    return os.fdopen(os.open(ruta, banderas, 0o600), "wb")
+
+
 def _obtener_clave():
     global _clave
     with _lock:
         if _clave is not None:
             return _clave
         DIR_SEGURIDAD.mkdir(parents=True, exist_ok=True)
+        _solo_dueno(DIR_SEGURIDAD, carpeta=True)
         archivo = DIR_SEGURIDAD / "clave.bin"
         try:
             datos = archivo.read_bytes()
             if len(datos) == 32:
                 _clave = datos
+                _solo_dueno(archivo)                           # una clave de antes, legible por todos: se cierra
                 return _clave
+            # Dañada: se guarda aparte (no se pierde) y se avisa, en vez de sobrescribirla en silencio.
+            archivo.replace(archivo.with_name(f"clave.danada-{time.strftime('%Y%m%d-%H%M%S')}.bin"))
+            alerta("La clave de firmas estaba dañada: se apartó y se creó una nueva. Los datos firmados con la "
+                   "anterior se volverán a firmar al guardarse.")
+        except FileNotFoundError:
+            pass
         except OSError:
             pass
         _clave = secrets.token_bytes(32)
-        archivo.write_bytes(_clave)
+        with _abrir_para_escribir(archivo) as f:
+            f.write(_clave)
+        _solo_dueno(archivo)
         _ocultar(archivo)
         return _clave
 
 
 def _ocultar(ruta):
-    if os.name == "nt":
+    if plataforma.ES_WINDOWS:
         try:
             import ctypes
             ctypes.windll.kernel32.SetFileAttributesW(str(ruta), 0x02)   # oculto
         except Exception:
             pass
+
+
+def proteger_datos(carpeta=None):
+    """Linux y macOS: datos/ y su carpeta de seguridad solo para su usuario (700), y sus archivos privados (memoria,
+    gastos, listas, conversación, firmas, clave) a 600. Arregla los que se crearon antes de esta protección.
+    Devuelve cuántos cerró. En Windows no hace nada (allí ya son de su usuario)."""
+    if plataforma.ES_WINDOWS:
+        return 0
+    carpeta = Path(carpeta or (RAIZ / "datos"))
+    cerrados = 0
+    for base in (carpeta, DIR_SEGURIDAD):
+        try:
+            if not base.is_dir():
+                continue
+            if base.stat().st_mode & 0o077:
+                _solo_dueno(base, carpeta=True)
+                cerrados += 1
+            for hijo in base.iterdir():
+                if hijo.is_symlink() or not hijo.is_file():
+                    continue
+                if hijo.suffix.lower() in (".json", ".firma", ".bak", ".bin", ".log", ".md", ".tmp") \
+                        and hijo.stat().st_mode & 0o077:
+                    _solo_dueno(hijo)
+                    cerrados += 1
+        except OSError:
+            continue
+    return cerrados
 
 
 def firmar(datos: bytes) -> str:
@@ -287,19 +393,22 @@ def escribir_json(ruta, contenido, indent=None, respaldo=True, sincronizar=False
             try:
                 actual = ruta.read_bytes()
                 if _firma_valida(ruta, actual) is True:
-                    _ruta_respaldo(ruta).write_bytes(actual)
-                    _ruta_firma(_ruta_respaldo(ruta)).write_text(firmar(actual), encoding="ascii")
+                    with _abrir_para_escribir(_ruta_respaldo(ruta)) as f:
+                        f.write(actual)
+                    with _abrir_para_escribir(_ruta_firma(_ruta_respaldo(ruta))) as f:
+                        f.write(firmar(actual).encode("ascii"))
                     _ultimo_respaldo[ruta] = ahora
             except OSError:
                 pass
         temporal = ruta.with_name(ruta.name + ".tmp")
-        with temporal.open("wb") as f:
+        with _abrir_para_escribir(temporal) as f:            # sin seguir enlaces y solo para su usuario
             f.write(datos)
             if sincronizar:
                 f.flush()
                 os.fsync(f.fileno())
         os.replace(temporal, ruta)
-        _ruta_firma(ruta).write_text(firmar(datos), encoding="ascii")
+        with _abrir_para_escribir(_ruta_firma(ruta)) as f:
+            f.write(firmar(datos).encode("ascii"))
     return True
 
 

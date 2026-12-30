@@ -2,20 +2,18 @@
 from __future__ import annotations
 import argparse
 import atexit
+import contextlib
 import copy
-import errno
 import hashlib
 import json
 import logging
 import os
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import threading
 import time
-import unicodedata
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -23,15 +21,17 @@ from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional
+if __name__ == "__main__":                       # lanzado como script: que encuentre utilidades/
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from utilidades.texto import busqueda as _texto_busqueda, clave_ruta as _clave   # las mismas que el reproductor
+from utilidades.duracion import medir as _medir_duracion
+from utilidades import plataforma
+from utilidades.formatos import (  # noqa: E402  (un solo sitio para los formatos de audio)
+    AJENAS, NO_COMPATIBLES, REPRODUCIBLES, TEMPORALES,
+    buscar_ffmpeg, comando_mp3, diagnosticar_extension, identificar_contenido, opciones_proceso, validar_estructura,
+)
 __all__ = ["SupervisorBiblioteca", "ConfigSupervisor", "validar_estructura"]
 VERSION = "2.0"
-EXTENSIONES_POR_DEFECTO = {".mp3", ".wav", ".ogg", ".flac"}
-# Audio conocido que MILLER (pygame) no reproduce. Cualquier otra extensión
-EXTENSIONES_NO_COMPATIBLES = {
-    ".m4a", ".aac", ".wma", ".opus", ".aiff", ".aif", ".ape", ".wv", ".amr",
-    ".ac3", ".dts", ".mka", ".mid", ".midi", ".mp2", ".ra", ".au", ".caf",
-}
-EXTENSIONES_TEMPORALES = {".part", ".crdownload", ".tmp", ".download", ".partial", ".!ut"}
 _RE_COPIA = re.compile(r"(\s*\(\d+\)|[\s_-]+(copy|copia)(\s*\(?\d+\)?)?)$", re.IGNORECASE)
 
 @dataclass
@@ -59,6 +59,9 @@ class ConfigSupervisor:
     max_conversiones_por_ciclo: int = 3       # el resto sigue en los ciclos siguientes
     espacio_minimo_mb: int = 300              # no convierte ni copia si queda menos espacio libre
     verificar_duracion: bool = True           # con ffprobe: el MP3 debe durar lo mismo que el original
+    recuperar_danados: bool = True            # antes de apartar una dañada, intenta salvar lo que aún suena
+    segundos_minimos_recuperados: float = 20.0
+    estandarizar_nombres: bool = False        # «Artista - Canción» (audio/nombres.py)
     # Plan de eliminación: días en cuarentena antes de borrar (None = nunca automáticamente).
     eliminacion_automatica: bool = False
     plan_eliminacion: dict = field(default_factory=lambda: {
@@ -70,20 +73,9 @@ class ConfigSupervisor:
         "no_compatibles": None,
     })
 
-def _clave(ruta) -> str:
-    """Misma clave que usa Reproductor._clave_archivo."""
-    try:
-        return str(Path(ruta).resolve()).casefold()
-    except (OSError, RuntimeError, TypeError):
-        return str(ruta).casefold()
-
 def _iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
-def _texto_busqueda(texto) -> str:
-    s = unicodedata.normalize("NFKD", str(texto or "").casefold())
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    return " ".join(re.sub(r"[_.()\[\]{}-]+", " ", s).split())
 
 def _leer_json(ruta: Path, defecto):
     try:
@@ -115,7 +107,7 @@ def _pid_activo(pid: int) -> bool:
         return False
     if pid == os.getpid():
         return True
-    if os.name == "nt":
+    if plataforma.ES_WINDOWS:
         try:
             import ctypes
             k32 = ctypes.windll.kernel32
@@ -137,327 +129,8 @@ def _pid_activo(pid: int) -> bool:
     except OSError:
         return False
     return True
-# Validación estructural (sin dependencias; solo lee cabeceras)
-_BR_V1 = {1: [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
-          2: [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
-          3: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]}
-_BR_V2 = {1: [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
-          2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
-          3: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]}
-_SR = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
+# Validación e identificación de formatos: en audio/formatos.py (la usan también la subida y el reproductor).
 
-def _longitud_trama_mp3(c: bytes) -> int:
-    if len(c) < 4 or c[0] != 0xFF or (c[1] & 0xE0) != 0xE0:
-        return 0
-    ver, capa_bits = (c[1] >> 3) & 3, (c[1] >> 1) & 3
-    br_i, sr_i, pad = (c[2] >> 4) & 15, (c[2] >> 2) & 3, (c[2] >> 1) & 1
-    if ver == 1 or capa_bits == 0 or br_i in (0, 15) or sr_i == 3:
-        return 0
-    capa = 4 - capa_bits
-    br = (_BR_V1 if ver == 3 else _BR_V2)[capa][br_i] * 1000
-    sr = _SR[ver][sr_i]
-    if capa == 1:
-        return (12 * br // sr + pad) * 4
-    if capa == 2 or ver == 3:
-        return 144 * br // sr + pad
-    return 72 * br // sr + pad
-
-def _inicio_tras_id3(f) -> int:
-    f.seek(0)
-    c = f.read(10)
-    if len(c) == 10 and c[:3] == b"ID3" and all(b < 0x80 for b in c[6:10]):
-        return 10 + ((c[6] << 21) | (c[7] << 14) | (c[8] << 7) | c[9]) + (10 if c[5] & 0x10 else 0)
-    return 0
-
-def _tipo_real(f) -> Optional[str]:
-    f.seek(0)
-    c = f.read(12)
-    if c[:4] in (b"RIFF", b"RF64") and c[8:12] == b"WAVE":
-        return "wav"
-    if c[:4] == b"OggS":
-        return "ogg"
-    if c[:4] == b"fLaC":
-        return "flac"
-    ini = _inicio_tras_id3(f)
-    if ini:
-        f.seek(ini)
-        return "flac" if f.read(4) == b"fLaC" else "mp3"
-    if len(c) >= 2 and c[0] == 0xFF and (c[1] & 0xE0) == 0xE0 and (c[1] & 0x06):   # capa != 00 (00 = AAC)
-        return "mp3"
-    return None
-
-def _validar_mp3(f, size):
-    ini = _inicio_tras_id3(f)
-    if ini >= size:
-        return "danado", ["la etiqueta ID3 ocupa más que el archivo"]
-    f.seek(ini)
-    bloque = f.read(262144)
-    pos = intentos = 0
-    while intentos < 50000:
-        i = bloque.find(b"\xff", pos)
-        if i < 0:
-            break
-        intentos += 1
-        pos = i + 1
-        if i + 1 >= len(bloque) or (bloque[i + 1] & 0xE0) != 0xE0:
-            continue
-        validas, j, fin = 0, i, False
-        while validas < 3:
-            if j + 4 > len(bloque):
-                fin = True
-                break
-            largo = _longitud_trama_mp3(bloque[j:j + 4])
-            if not largo:
-                break
-            validas += 1
-            j += largo
-        if validas >= 3 or (fin and validas >= 1):
-            return "ok", []
-    return "danado", ["no se encontraron tramas MPEG válidas"]
-
-def _validar_wav(f, size):
-    f.seek(0)
-    cab = f.read(12)
-    if len(cab) < 12 or cab[:4] not in (b"RIFF", b"RF64") or cab[8:12] != b"WAVE":
-        return "danado", ["cabecera RIFF/WAVE inválida"]
-    pos, fmt, datos = 12, None, None
-    while pos + 8 <= size:
-        f.seek(pos)
-        h = f.read(8)
-        if len(h) < 8:
-            break
-        cid, csz = h[:4], struct.unpack("<I", h[4:])[0]
-        if cid == b"fmt ":
-            fmt = f.read(min(csz, 40))
-        elif cid == b"data":
-            datos = (pos + 8, csz)
-            break
-        pos += 8 + csz + (csz & 1)
-    if fmt is None or len(fmt) < 16:
-        return "danado", ["falta el bloque 'fmt '"]
-    _tag, canales, tasa, _bps, alineacion, bits = struct.unpack("<HHIIHH", fmt[:16])
-    if not (canales and tasa and alineacion and bits):
-        return "danado", ["parámetros de formato inválidos"]
-    if datos is None:
-        return "danado", ["falta el bloque 'data'"]
-    inicio, declarado = datos
-    presente = size - inicio
-    if presente <= 0:
-        return "danado", ["no contiene muestras de audio"]
-    if declarado not in (0, 0xFFFFFFFF) and presente < declarado:
-        return "advertencia", [f"datos truncados (declarados {declarado} B, presentes {presente} B)"]
-    return "ok", []
-
-def _validar_ogg(f, size):
-    f.seek(0)
-    p = f.read(27)
-    if len(p) < 27 or p[:4] != b"OggS" or p[4] != 0:
-        return "danado", ["cabecera Ogg inválida"]
-    tabla = f.read(p[26])
-    if len(tabla) < p[26]:
-        return "danado", ["primera página Ogg truncada"]
-    cuerpo = f.read(sum(tabla))
-    if not cuerpo.startswith((b"\x01vorbis", b"OpusHead", b"\x7fFLAC", b"Speex   ")):
-        return "danado", ["cabecera de códec Ogg desconocida"]
-    if f.read(4) != b"OggS":
-        return "danado", ["falta la segunda página Ogg"]
-    f.seek(max(0, size - 65536))
-    if b"OggS" not in f.read():
-        return "advertencia", ["sin página final (posible truncamiento)"]
-    return "ok", []
-
-def _validar_flac(f, size):
-    ini = _inicio_tras_id3(f)
-    f.seek(ini)
-    if f.read(4) != b"fLaC":
-        return "danado", ["marca 'fLaC' ausente"]
-    pos, primero, ultimo, vueltas = ini + 4, True, False, 0
-    while not ultimo and vueltas < 1000:
-        vueltas += 1
-        f.seek(pos)
-        h = f.read(4)
-        if len(h) < 4:
-            return "danado", ["metadatos FLAC truncados"]
-        ultimo, tipo, largo = bool(h[0] & 0x80), h[0] & 0x7F, int.from_bytes(h[1:4], "big")
-        if tipo == 127:
-            return "danado", ["bloque de metadatos FLAC inválido"]
-        if primero:
-            if tipo != 0 or largo != 34:
-                return "danado", ["falta STREAMINFO"]
-            si = f.read(34)
-            if len(si) < 34 or ((si[10] << 12) | (si[11] << 4) | (si[12] >> 4)) == 0:
-                return "danado", ["STREAMINFO inválido"]
-            primero = False
-        pos += 4 + largo
-        if pos >= size:
-            return "danado", ["los metadatos exceden el tamaño del archivo"]
-    f.seek(pos)
-    t = f.read(2)
-    if len(t) < 2 or t[0] != 0xFF or (t[1] & 0xFC) != 0xF8:
-        return "danado", ["no hay tramas de audio tras los metadatos"]
-    return "ok", []
-_VALIDADORES = {"mp3": _validar_mp3, "wav": _validar_wav, "ogg": _validar_ogg, "flac": _validar_flac}
-
-def validar_estructura(f, size: int, ext: str, tamano_minimo: int = 64):
-    """Valida cabeceras y estructura. Devuelve (estado, detalles)."""
-    if size == 0:
-        return "danado", ["archivo vacío"]
-    if size < tamano_minimo:
-        return "danado", [f"archivo demasiado pequeño ({size} bytes)"]
-    esperado = ext.lower().lstrip(".")
-    real = _tipo_real(f)
-    validador = _VALIDADORES.get(real or esperado)
-    if validador is None:
-        return "advertencia", [f"formato {ext} no verificable estructuralmente"]
-    estado, detalles = validador(f, size)
-    if real and real != esperado:
-        detalles = detalles + [f"la extensión {ext} no coincide con el contenido ({real})"]
-        if estado == "ok":
-            estado = "advertencia"
-    return estado, detalles
-# Identificación del contenido real (detección de archivos adulterados)
-_FAMILIAS = {
-    "mp3":  ({".mp3"}, ".mp3", ".mp3", "MP3"),
-    "wav":  ({".wav", ".wave"}, ".wav", ".wav", "WAV"),
-    "ogg":  ({".ogg", ".oga", ".opus", ".ogv"}, ".ogg", ".ogv", "OGG"),
-    "flac": ({".flac"}, ".flac", ".flac", "FLAC"),
-    "mp4":  ({".m4a", ".mp4", ".m4b", ".m4v", ".mov", ".3gp", ".aac"}, ".m4a", ".mp4", "MP4"),
-    "webm": ({".webm", ".weba", ".mka", ".mkv"}, ".webm", ".webm", "WebM"),
-    "mkv":  ({".mkv", ".mka", ".webm"}, ".mka", ".mkv", "Matroska"),
-    "asf":  ({".wma", ".wmv", ".asf"}, ".wma", ".wmv", "Windows Media"),
-    "aac":  ({".aac", ".adts"}, ".aac", ".aac", "AAC"),
-    "amr":  ({".amr"}, ".amr", ".amr", "AMR"),
-    "aiff": ({".aiff", ".aif", ".aifc"}, ".aiff", ".aiff", "AIFF"),
-    "ape":  ({".ape"}, ".ape", ".ape", "Monkey's Audio"),
-    "wv":   ({".wv"}, ".wv", ".wv", "WavPack"),
-    "midi": ({".mid", ".midi"}, ".mid", ".mid", "MIDI"),
-    "flv":  ({".flv"}, ".flv", ".flv", "FLV"),
-    "avi":  ({".avi"}, ".avi", ".avi", "AVI"),
-    "mpeg": ({".mpg", ".mpeg", ".vob"}, ".mpg", ".mpg", "MPEG"),
-    "ts":   ({".ts", ".mts", ".m2ts"}, ".ts", ".ts", "MPEG-TS"),
-}
-TIPOS_COMPATIBLES = {"mp3", "wav", "ogg", "flac"}       # lo que pygame reproduce
-_SOLO_VIDEO = {"flv", "avi", "mpeg", "ts"}               # contenedores de vídeo por naturaleza
-
-def _cajas_mp4(f, inicio: int, fin: int, profundidad: int = 0):
-    """Recorre cajas ISO-BMFF sin leer los datos: solo cabeceras (8-16 bytes cada una)."""
-    pos, n = inicio, 0
-    while pos + 8 <= fin and n < 4096:
-        n += 1
-        f.seek(pos)
-        cab = f.read(8)
-        if len(cab) < 8:
-            return
-        tam, tipo = struct.unpack(">I4s", cab)
-        cabecera = 8
-        if tam == 1:
-            ext = f.read(8)
-            if len(ext) < 8:
-                return
-            tam, cabecera = struct.unpack(">Q", ext)[0], 16
-        elif tam == 0:
-            tam = fin - pos
-        if tam < cabecera:
-            return
-        yield tipo, pos + cabecera, pos + tam, profundidad
-        pos += tam
-
-def _pistas_mp4(f, size: int):
-    """Devuelve (tiene_audio, tiene_video) leyendo moov/trak/mdia/hdlr."""
-    audio = video = False
-    for tipo, ini, fin, _ in _cajas_mp4(f, 0, size):
-        if tipo != b"moov":
-            continue
-        for t2, i2, f2, _ in _cajas_mp4(f, ini, fin):
-            if t2 != b"trak":
-                continue
-            for t3, i3, f3, _ in _cajas_mp4(f, i2, f2):
-                if t3 != b"mdia":
-                    continue
-                for t4, i4, f4, _ in _cajas_mp4(f, i3, f3):
-                    if t4 == b"hdlr":
-                        f.seek(i4 + 8)
-                        manejador = f.read(4)
-                        audio |= manejador == b"soun"
-                        video |= manejador == b"vide"
-    return audio, video
-
-def _pistas_matroska(f):
-    f.seek(0)
-    bloque = f.read(256 * 1024)
-    return b"A_" in bloque and any(c in bloque for c in (b"A_OPUS", b"A_VORBIS", b"A_AAC", b"A_MPEG", b"A_FLAC", b"A_PCM", b"A_AC3")), \
-        any(c in bloque for c in (b"V_VP8", b"V_VP9", b"V_AV1", b"V_MPEG4", b"V_MPEGH", b"V_MPEG2", b"V_THEORA"))
-
-def identificar_contenido(f, size: int) -> Optional[dict]:
-    """Identifica el tipo REAL por su firma, sin fiarse de la extensión."""
-    f.seek(0)
-    c = f.read(64)
-    if len(c) < 12:
-        return None
-    real, audio, video = None, True, False
-    if c[4:8] == b"ftyp":
-        real = "mp4"
-        try:
-            audio, video = _pistas_mp4(f, size)
-        except (OSError, struct.error):
-            audio, video = True, False
-    elif c[:4] == b"\x1aE\xdf\xa3":
-        real = "webm" if b"webm" in c else "mkv"
-        audio, video = _pistas_matroska(f)
-    elif c[:16] == b"0&\xb2u\x8ef\xcf\x11\xa6\xd9\x00\xaa\x00b\xce\x6c":
-        real = "asf"
-        f.seek(0)
-        cab = f.read(64 * 1024)
-        video = b"\xc0\xef\x19\xbcM[\xcf\x11\xa8\xfd\x00\x80_\\D+" in cab   # ASF_Video_Media
-    elif c[:4] in (b"RIFF", b"RF64") and c[8:12] == b"AVI ":
-        real, video = "avi", True
-    elif c[:4] == b"FORM" and c[8:12] in (b"AIFF", b"AIFC"):
-        real = "aiff"
-    elif c[:3] == b"FLV":
-        real, video = "flv", True
-    elif c[:4] == b"\x00\x00\x01\xba":
-        real, video = "mpeg", True
-    elif c[0] == 0x47 and size > 376:
-        f.seek(188)
-        if f.read(1) == b"\x47":
-            real, video = "ts", True
-    elif c[:6] == b"#!AMR\n" or c[:9] == b"#!AMR-WB\n":
-        real = "amr"
-    elif c[:4] == b"MAC ":
-        real = "ape"
-    elif c[:4] == b"wvpk":
-        real = "wv"
-    elif c[:4] == b"MThd":
-        real = "midi"
-    elif len(c) >= 2 and c[0] == 0xFF and (c[1] & 0xF6) == 0xF0:   # ADTS (capa 00)
-        real = "aac"
-    if real is None:
-        real = _tipo_real(f)
-        if real is None:
-            return None
-    if real == "ogg":                       # ¿la primera pista es vídeo (Theora / Daala)?
-        f.seek(0)
-        bloque = f.read(64 * 1024)
-        video = b"\x80theora" in bloque or b"\x80daala" in bloque
-        audio = any(x in bloque for x in (b"\x01vorbis", b"OpusHead", b"\x7fFLAC", b"Speex   "))
-    nombre = _FAMILIAS[real][3]
-    if real in _SOLO_VIDEO or video:
-        descripcion = f"vídeo {nombre}" + (" con audio" if audio else " sin audio")
-    else:
-        descripcion = f"audio {nombre}"
-    return {"real": real, "audio": bool(audio), "video": bool(video), "descripcion": descripcion}
-
-def diagnosticar_extension(ext: str, info: Optional[dict]) -> Optional[dict]:
-    """Compara la extensión con el contenido real. None si son coherentes o no se sabe."""
-    if not info:
-        return None
-    coherentes, ext_audio, ext_video, _ = _FAMILIAS[info["real"]]
-    ext = ext.lower()
-    if ext in coherentes:
-        return None
-    correcta = ext_video if info["video"] else ext_audio
-    return {**info, "ext_actual": ext, "ext_correcta": correcta,
-            "compatible": info["real"] in TIPOS_COMPATIBLES and not info["video"]}
 # Verificación profunda: se ejecuta en un PROCESO APARTE con el controlador de
 _SCRIPT_VERIFICACION = r'''
 import json, os, sys, time
@@ -494,6 +167,7 @@ emitir(estado="ok")
 class SupervisorBiblioteca:
     LATIDO_CADUCADO = 90.0
     ARCHIVO_ESTADO = "estado_supervisor.json"
+    ARCHIVO_NOMBRES = "nombres.json"
     ARCHIVO_INFORME = "informe_biblioteca.json"
     ARCHIVO_MANIFIESTO = "manifiesto.json"
     def __init__(self, reproductor=None, carpeta=None, config: Optional[ConfigSupervisor] = None):
@@ -512,7 +186,7 @@ class SupervisorBiblioteca:
         self.dir_cuarentena = (Path(self.cfg.carpeta_cuarentena) if self.cfg.carpeta_cuarentena
                                else self.carpeta / "cuarentena").resolve()
         self.dir_datos.mkdir(parents=True, exist_ok=True)
-        self._ext_ok = {e.lower() for e in (getattr(reproductor, "EXTENSIONES_AUDIO", None) or EXTENSIONES_POR_DEFECTO)}
+        self._ext_ok = {e.lower() for e in (getattr(reproductor, "EXTENSIONES_AUDIO", None) or REPRODUCIBLES)}
         self._mutex = threading.RLock()          # solo estado interno; jamás se toma el lock del reproductor
         self._ciclo_lock = threading.Lock()
         self._stop = threading.Event()
@@ -529,9 +203,19 @@ class SupervisorBiblioteca:
         self._memo_cache = None
         self._n_ciclos = 0
         self._ultimo_ciclo_t: Optional[float] = None
+        self._reintento_t: Optional[float] = None    # cuándo volver a mirar lo que acababa de cambiar (aún no estable)
         self._firma_ciclo = None
         self._informe: dict = {}
         self._contenido: dict = {}          # clave -> (huella, diagnóstico de extensión)
+        self._sin_arreglo: dict = {}        # clave -> huella de lo que no se pudo convertir (no se reintenta sin cambios)
+        self._veredictos = _leer_json(self.dir_datos / self.ARCHIVO_PAPELERA, {})      # lo que sabe de cada cosa que usted borró
+        self._sin_contar = []                # acciones que la ventana aún no ha contado
+        self._fase = ""                      # qué está haciendo ahora; "" = en reposo (lo mira el robot de la ventana)
+        self._ajenas: list = []              # tareas hechas fuera del ciclo (p. ej. pasar canciones subidas): el robot las muestra
+        self.al_renombrar = None             # callable(nombre viejo, nombre nuevo): lo conecta Comandos
+        self._nombres = _leer_json(self.dir_datos / self.ARCHIVO_NOMBRES, {})      # lo renombrado y lo que no se toca
+        self._rescate_ids = None             # cuáles (None = todas)
+        self._rescate = False               # hay canciones por devolver desde la cuarentena
         self._ffmpeg: Optional[str] = None
         self._ffmpeg_buscado = False
         self._limpieza_pedida: Optional[set] = None   # categorías pedidas por el usuario
@@ -592,6 +276,33 @@ class SupervisorBiblioteca:
         if h is not None and h.is_alive() and h is not threading.current_thread():
             h.join(timeout)
         self._liberar_instancia()
+    def ocupado(self) -> str:
+        """Qué está haciendo en este momento, en palabras; "" si está en reposo."""
+        with self._mutex:
+            ajena = self._ajenas[-1] if self._ajenas else ""
+        return ajena or self._fase or ("devolviendo canciones a la biblioteca" if self._rescate and self.esta_activo() and not self._pausado else "")
+
+    @contextlib.contextmanager
+    def trabajo_en_curso(self, texto: str):
+        """Marca una tarea hecha fuera del ciclo: mientras dura, ocupado() la dice y el robot de la ventana se pinta en verde."""
+        with self._mutex:
+            self._ajenas.append(texto)
+        try:
+            yield
+        finally:
+            with self._mutex:
+                if texto in self._ajenas:
+                    self._ajenas.remove(texto)
+
+    def recoger_acciones(self) -> list:
+        """Lo hecho desde la última vez que se preguntó (para contarlo una sola vez al terminar)."""
+        with self._mutex:
+            hechas, self._sin_contar = self._sin_contar, []
+        return hechas
+    def vueltas(self) -> int:
+        return self._n_ciclos
+    def esta_pausado(self) -> bool:
+        return self._pausado
     def esta_activo(self) -> bool:
         return bool(self._hilo and self._hilo.is_alive())
     def pausar(self) -> None:
@@ -775,7 +486,7 @@ class SupervisorBiblioteca:
     def _abierto_por_otro(self, ruta: Path) -> bool:
         """Bloqueo a nivel de sistema operativo (segunda barrera)."""
         try:
-            if os.name == "nt":
+            if plataforma.ES_WINDOWS:
                 try:
                     os.rename(ruta, ruta)   # no-op; falla con PermissionError si está abierto
                 except PermissionError:
@@ -808,6 +519,15 @@ class SupervisorBiblioteca:
             return (st.st_size, st.st_mtime_ns)
         except OSError:
             return None
+    def _cuando_estable(self, firma) -> Optional[float]:
+        """Si el archivo más reciente aún no es estable, el momento (monótono) en que lo será; None si todo está quieto."""
+        if not firma:
+            return None
+        ahora_ns = time.time_ns()
+        mas_reciente = max(m for _nombre, _tam, m in firma)
+        restante_ns = self.cfg.estabilidad_segundos * 1e9 - (ahora_ns - mas_reciente)
+        return time.monotonic() + restante_ns / 1e9 + 0.5 if restante_ns > 0 else None
+
     def _firma(self):
         try:
             with os.scandir(self.carpeta) as it:
@@ -831,9 +551,9 @@ class SupervisorBiblioteca:
                 continue
             ruta = Path(e.path)
             ext = ruta.suffix.lower()
-            clase = ("temporal" if ext in EXTENSIONES_TEMPORALES else
+            clase = ("temporal" if ext in TEMPORALES else
                      "soportado" if ext in self._ext_ok else
-                     "no_compatible" if ext in EXTENSIONES_NO_COMPATIBLES else "otro")
+                     "no_compatible" if ext in NO_COMPATIBLES else "otro")
             edad = (ahora_ns - st.st_mtime_ns) / 1e9
             salida.append({"ruta": ruta, "nombre": e.name, "ext": ext, "clase": clase,
                            "size": st.st_size, "fp": (st.st_size, st.st_mtime_ns),
@@ -845,7 +565,7 @@ class SupervisorBiblioteca:
             return "inconcluso", "verificación profunda no disponible"
         completa = size <= self.cfg.max_bytes_decodificacion_completa
         env = dict(os.environ, SDL_AUDIODRIVER="dummy", SDL_VIDEODRIVER="dummy", PYGAME_HIDE_SUPPORT_PROMPT="1")
-        extra = {"creationflags": 0x08000000 | 0x00004000} if os.name == "nt" else {}   # sin ventana y con prioridad baja
+        extra = opciones_proceso()
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-c", _SCRIPT_VERIFICACION, str(ruta), "1" if completa else "0"],
@@ -1025,6 +745,12 @@ class SupervisorBiblioteca:
     def restaurar_de_cuarentena(self, id_o_nombre: str) -> bool:
         """Devuelve un archivo a la biblioteca. Queda exento de nuevas acciones mientras no cambie."""
         q = str(id_o_nombre or "").strip().casefold()
+        if q.startswith("x:"):
+            from utilidades import explorador_archivos as ex
+            e = next((a for a in self.archivos_borrados() if a["id"].casefold() == q), None)
+            if e is not None:
+                ex.devolver_de_papelera(self._base(), e)
+            return e is not None
         with self._mutex:
             entrada = next((e for e in reversed(self._manifiesto)
                             if self._vigente(e) and q in (str(e.get("id", "")).casefold(),
@@ -1051,33 +777,17 @@ class SupervisorBiblioteca:
             self._log.info(f"Restaurado: {destino.name}")
             return True
     def _buscar_ffmpeg(self) -> Optional[str]:
-        """FFmpeg es opcional: config > modelos/ del proyecto > PATH. Se verifica una vez."""
+        """FFmpeg es opcional: config > modelos/ del proyecto > PATH. Se busca una vez (audio/formatos.py)."""
         if self._ffmpeg_buscado:
             return self._ffmpeg
         self._ffmpeg_buscado = True
-        nombres = ("ffmpeg.exe", "ffmpeg") if os.name == "nt" else ("ffmpeg",)
-        candidatos = [Path(self.cfg.ruta_ffmpeg)] if self.cfg.ruta_ffmpeg else []
-        modelos = self.carpeta.parent / "modelos"
-        for nombre in nombres:
-            candidatos += [modelos / "ffmpeg-master-gpl" / "bin" / nombre]
-            try:
-                candidatos += list(modelos.rglob(nombre))[:5] if modelos.is_dir() else []
-            except OSError:
-                pass
-            if shutil.which(nombre):
-                candidatos.append(Path(shutil.which(nombre)))
-        extra = {"creationflags": 0x08000000 | 0x00004000} if os.name == "nt" else {}   # sin ventana y con prioridad baja
-        for c in candidatos:
-            try:
-                if c.is_file() and subprocess.run([str(c), "-version"], stdin=subprocess.DEVNULL,
-                                                  capture_output=True, timeout=10, **extra).returncode == 0:
-                    self._ffmpeg = str(c)
-                    self._log.info(f"FFmpeg disponible para reparar archivos: {c}")
-                    return self._ffmpeg
-            except (OSError, subprocess.SubprocessError):
-                continue
-        self._log.info("FFmpeg no disponible: los adulterados no compatibles solo se corrigen y se apartan.")
-        return None
+        self._ffmpeg = buscar_ffmpeg(self.cfg.ruta_ffmpeg, self.carpeta.parent / "modelos")
+        if self._ffmpeg:
+            self._log.info(f"FFmpeg disponible para reparar archivos: {self._ffmpeg}")
+        else:
+            self._log.info("FFmpeg no disponible: los adulterados no compatibles solo se corrigen y se apartan.")
+        return self._ffmpeg
+
     def _contenido_de(self, e: dict) -> Optional[dict]:
         """Diagnóstico de extensión (con caché por huella). None = coherente o desconocido."""
         guardado = self._contenido.get(e["clave"])
@@ -1097,14 +807,11 @@ class SupervisorBiblioteca:
             destino = carpeta / f"{base} (reparado{'' if n == 1 else ' ' + str(n)}){ext}"
             n += 1
         return destino
-    def _convertir_a_mp3(self, ffmpeg: str, origen: Path, destino: Path) -> bool:
-        extra = {"creationflags": 0x08000000 | 0x00004000} if os.name == "nt" else {}   # sin ventana, prioridad baja
-        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(origen),
-               "-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-q:a", "2", "-map_metadata", "0",
-               "-id3v2_version", "3", "-threads", "1", str(destino)]
+    def _convertir_a_mp3(self, ffmpeg: str, origen: Path, destino: Path, tolerante: bool = False) -> bool:
+        cmd = comando_mp3(ffmpeg, origen, destino, tolerante)
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.PIPE, text=True, **extra)
+                                    stderr=subprocess.PIPE, text=True, **opciones_proceso())
         except OSError as ex:
             self._log.warning(f"No se pudo lanzar FFmpeg: {ex}")
             return False
@@ -1123,7 +830,7 @@ class SupervisorBiblioteca:
                         return False
         finally:
             self._proc = None
-        if proc.returncode != 0:
+        if proc.returncode != 0 and not (tolerante and destino.is_file()):
             self._log.warning(f"FFmpeg no pudo convertir {origen.name}: {(err or '').strip()[:160]}")
             return False
         try:
@@ -1141,27 +848,41 @@ class SupervisorBiblioteca:
                 return False
         return True
     def _duracion(self, ruta: Path) -> Optional[float]:
-        """Duración en segundos con ffprobe (junto a ffmpeg). None si no se puede medir."""
-        if not self._ffmpeg:
-            return None
-        ffprobe = Path(self._ffmpeg).with_name("ffprobe" + Path(self._ffmpeg).suffix)
-        if not ffprobe.is_file():
-            ffprobe = Path(shutil.which("ffprobe") or "")
-            if not ffprobe.is_file():
-                return None
-        extra = {"creationflags": 0x08000000 | 0x00004000} if os.name == "nt" else {}   # sin ventana y con prioridad baja
-        try:
-            r = subprocess.run([str(ffprobe), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
-                                str(ruta)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, **extra)
-            return float(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return None
+        """Duración en segundos, medida con el mismo FFmpeg (utilidades/duracion.py). None si no se puede medir."""
+        return _medir_duracion(ruta, self._ffmpeg) if self._ffmpeg else None
+
     def _hay_espacio(self, necesario: int) -> bool:
         try:
             libre = shutil.disk_usage(self.carpeta).free
         except OSError:
             return True
         return libre - necesario > self.cfg.espacio_minimo_mb * 1024 * 1024
+    def podar_historial(self, dias: float = 60, maximo: int = 100) -> int:
+        """El manifiesto guarda también lo que ya se borró o se restauró: es historia, y crecía sin fin (se lee y se
+        escribe entero en cada revisión). Conserva TODO lo que sigue en cuarentena o en la papelera, y de la historia
+        solo lo de los últimos «dias» días, como mucho «maximo» entradas. Devuelve cuántas quitó."""
+        limite = time.time() - float(dias) * 86400
+
+        def cuando(e):
+            for clave in ("eliminado", "restaurado", "purgado", "perdido"):
+                try:
+                    return datetime.fromisoformat(str(e[clave])).timestamp()
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return float(e.get("ts", 0) or 0)
+
+        with self._mutex:
+            vigentes = [e for e in self._manifiesto if self._vigente(e)]
+            historia = sorted((e for e in self._manifiesto if not self._vigente(e)), key=cuando)
+            historia = [e for e in historia if cuando(e) >= limite][-int(maximo):] if maximo > 0 else []
+            quitadas = len(self._manifiesto) - len(vigentes) - len(historia)
+            if quitadas:
+                guardar = set(map(id, vigentes + historia))
+                self._manifiesto = [e for e in self._manifiesto if id(e) in guardar]
+                self._guardar_manifiesto()
+                self._log.info(f"Historial de la cuarentena podado: {quitadas} entradas antiguas.")
+        return quitadas
+
     def _mantenimiento(self) -> None:
         """Al arrancar: borra temporales huérfanos y marca entradas cuyo archivo ya no existe."""
         temporal = self.dir_cuarentena / "_temporal"
@@ -1211,6 +932,10 @@ class SupervisorBiblioteca:
             return r and {"accion": "cuarentena", "archivo": e["nombre"], "motivo": r["motivo"]}
         convertido = None
         ffmpeg = self._buscar_ffmpeg()
+        if not ffmpeg:                            # sin él no se puede convertir: la canción se queda donde está
+            self._sin_arreglo[e["clave"]] = tuple(e["fp"])
+            self._log.warning(f"{ruta.name}: {desc}. Hace falta FFmpeg para convertirlo; no se mueve.")
+            return None
         if ffmpeg and not self._hay_espacio(e["size"] * 3):
             self._log.warning(f"Espacio en disco insuficiente: no se convierte {ruta.name}.")
             return None
@@ -1222,15 +947,19 @@ class SupervisorBiblioteca:
                 convertido = tmp
             else:
                 tmp.unlink(missing_ok=True)
+                if d.get("coherente"):            # bien nombrada pero no se pudo convertir: no se aparta
+                    self._sin_arreglo[e["clave"]] = tuple(e["fp"])
+                    return None
         def descartar():
             if convertido is not None:
                 convertido.unlink(missing_ok=True)
         if self._stop.is_set() or self._fp_actual(ruta) != tuple(e["fp"]) or not self._apto(ruta)[0]:
             descartar()
             return None
-        motivo = (f"{desc} con extensión {d['ext_actual']}" +
+        motivo = (f"{desc}: formato que no puedo reproducir; convertido a MP3" if d.get("coherente") else
+                  f"{desc} con extensión {d['ext_actual']}" +
                   ("; convertido a MP3" if convertido else "; sin FFmpeg para convertirlo"))
-        r = self._mover_a_cuarentena(ruta, "adulterados", motivo, {**info, "reparado": False},
+        r = self._mover_a_cuarentena(ruta, "adulterados", motivo, {**info, "reparado": False, "coherente": bool(d.get("coherente"))},
                                      nombre_destino=nombre_real)
         if not r:
             descartar()
@@ -1250,8 +979,343 @@ class SupervisorBiblioteca:
             self._guardar_manifiesto()
         self._log.info(f"Reparado: {e['nombre']} convertido a MP3 real → {destino.name}")
         return {"accion": "convertido", "archivo": e["nombre"], "nuevo": destino.name, "motivo": motivo}
+    def _es_unica_copia(self, entrada: dict) -> bool:
+        """True si el original apartado es lo único que queda de esa canción: su MP3 ya no está en la biblioteca."""
+        if entrada.get("categoria") not in ("adulterados", "danados") or not entrada.get("reparado"):
+            return False
+        return not (self.carpeta / str(entrada.get("reparado_como") or "")).is_file()
+    def unicas_copias(self) -> list:
+        """Canciones que solo existen en la cuarentena (se pueden rescatar)."""
+        with self._mutex:
+            return [e.get("nombre") for e in self._manifiesto if self._vigente(e) and self._es_unica_copia(e)]
+    def rescatar_unicas(self, ids=None) -> int:
+        """Pide devolver a la biblioteca, en MP3, las canciones que solo quedan en la cuarentena. Devuelve cuántas son."""
+        with self._mutex:
+            n = sum(1 for e in self._manifiesto if self._vigente(e) and self._es_unica_copia(e) and (ids is None or e.get("id") in ids))
+        if n and self._buscar_ffmpeg():
+            self._rescate_ids = None if ids is None else set(ids)
+            self._rescate, self._solicitud = True, True
+            self._wake.set()
+            return n
+        return -n
+    def _rescatar_pendientes(self) -> list:
+        """Unas pocas por vuelta, hasta acabar. El original sigue en la cuarentena: nada se pierde si algo falla."""
+        if not self._rescate or not self._buscar_ffmpeg():
+            return []
+        with self._mutex:
+            faltan = [e for e in self._manifiesto if self._vigente(e) and self._es_unica_copia(e) and not e.get("rescate_fallido")
+                      and (self._rescate_ids is None or e.get("id") in self._rescate_ids)]
+        hechas = []
+        for e in faltan[:self.cfg.max_conversiones_por_ciclo]:
+            origen = self._ruta_en_cuarentena(e)
+            if self._stop.is_set() or origen is None or not origen.is_file() or not self._hay_espacio(origen.stat().st_size * 3):
+                break
+            temporal = self.dir_cuarentena / "_temporal"
+            temporal.mkdir(parents=True, exist_ok=True)
+            tmp = temporal / f"{uuid.uuid4().hex}.mp3"
+            if self._convertir_a_mp3(self._ffmpeg, origen, tmp):
+                destino = self._nombre_libre(self.carpeta, Path(str(e.get("reparado_como") or e["nombre"])).stem, ".mp3")
+                if self._copiar_y_borrar(tmp, destino):
+                    with self._mutex:
+                        e["reparado_como"], e["ts"] = destino.name, time.time()     # el plazo de borrado empieza de nuevo
+                        self._guardar_manifiesto()
+                    self._log.info(f"Rescatada de la cuarentena: {destino.name}")
+                    hechas.append({"accion": "rescatada", "archivo": e["nombre"], "nuevo": destino.name,
+                                   "motivo": "su MP3 ya no estaba en la biblioteca"})
+                    continue
+            tmp.unlink(missing_ok=True)
+            if self._stop.is_set():
+                break
+            with self._mutex:
+                e["rescate_fallido"] = _iso()
+                self._guardar_manifiesto()
+        sin_espacio = bool(faltan) and not hechas and not any(e.get("rescate_fallido") for e in faltan)
+        self._rescate = self._solicitud = len(faltan) > self.cfg.max_conversiones_por_ciclo and not sin_espacio
+        return hechas
+    # ------------------------------------------------------------ vía «dañada»: salvar lo que aún suena
+    def _recuperar(self, e: dict, salud: dict) -> Optional[dict]:
+        """Vuelve a grabar la parte legible en un MP3 sano. El original dañado va a la cuarentena. None si no hay nada que salvar."""
+        ruta, ffmpeg = e["ruta"], self._buscar_ffmpeg()
+        if not self.cfg.recuperar_danados or not ffmpeg or not self._hay_espacio(e["size"] * 3):
+            return None
+        temporal = self.dir_cuarentena / "_temporal"
+        temporal.mkdir(parents=True, exist_ok=True)
+        tmp = temporal / f"{uuid.uuid4().hex}.mp3"
+        prometida, revisar = self._duracion(ruta), self.cfg.verificar_duracion
+        self.cfg.verificar_duracion = False                       # aquí sí se espera que dure menos
+        try:
+            hecho = self._convertir_a_mp3(ffmpeg, ruta, tmp, tolerante=True)
+        finally:
+            self.cfg.verificar_duracion = revisar
+        dura = self._duracion(tmp) if hecho else None
+        if not dura or dura < self.cfg.segundos_minimos_recuperados or self._fp_actual(ruta) != tuple(e["fp"]):
+            tmp.unlink(missing_ok=True)
+            return None
+        falta = bool(prometida and dura < prometida * 0.95)
+        detalle = "; ".join(salud["detalles"]) or "dañado"
+        r = self._mover_a_cuarentena(ruta, "danados", detalle, {"reparado": False})
+        if not r:
+            tmp.unlink(missing_ok=True)
+            return None
+        destino = self._nombre_libre(self.carpeta, ruta.stem, ".mp3")
+        if not self._copiar_y_borrar(tmp, destino):
+            self.restaurar_de_cuarentena(r["id"])
+            return None
+        with self._mutex:
+            r["reparado"], r["reparado_como"] = True, destino.name
+            self._guardar_manifiesto()
+        suena = f"{int(dura // 60)}:{int(dura % 60):02d}"
+        self._log.info(f"Recuperada: {ruta.name} ({suena}{', incompleta' if falta else ''})")
+        return {"accion": "recuperada", "archivo": e["nombre"], "nuevo": destino.name, "incompleta": falta,
+                "motivo": f"{detalle}; salvé {suena}" + (f" de {int(prometida // 60)}:{int(prometida % 60):02d}" if falta else "")}
+    # ------------------------------------------------------------ vía «nombre»: Artista - Canción
+    def _etiqueta(self, ruta: Path):
+        """(artista, título) escritos dentro del archivo, o None."""
+        ffmpeg = self._buscar_ffmpeg()
+        ffprobe = Path(ffmpeg).with_name("ffprobe" + Path(ffmpeg).suffix) if ffmpeg else None
+        if ffprobe is None or not ffprobe.is_file():
+            return None
+        extra = opciones_proceso()
+        try:
+            r = subprocess.run([str(ffprobe), "-v", "error", "-show_entries", "format_tags=artist,title", "-of", "json", str(ruta)],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, **extra)
+            t = {k.lower(): str(v).strip() for k, v in json.loads(r.stdout or "{}").get("format", {}).get("tags", {}).items()}
+            return (t["artist"], t["title"]) if t.get("artist") and t.get("title") else None
+        except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+            return None
+    def _guardar_nombres(self) -> None:
+        self._nombres["hechos"] = self._nombres.get("hechos", [])[-1000:]
+        self._nombres["respetar"] = self._nombres.get("respetar", [])[-1000:]
+        _escribir_json(self.dir_datos / self.ARCHIVO_NOMBRES, self._nombres)
+    def respetar_nombre(self, nombre: str) -> None:
+        """Un nombre que eligió el usuario: no se vuelve a cambiar."""
+        with self._mutex:
+            lista = self._nombres.setdefault("respetar", [])
+            if nombre not in lista:
+                lista.append(nombre)
+                self._guardar_nombres()
+    def _estandarizar_nombres(self) -> list:
+        from audio.nombres import artistas_de, estandar, trocear
+        with self._mutex:
+            respetar = set(self._nombres.get("respetar", []))         # lo que el usuario dejó como está; el resto se revisa
+            apartados = [str(e.get("nombre", "")) for e in self._manifiesto]
+        inv = [e for e in (self._inventario() or []) if e["clase"] == "soportado"]
+        pendientes = [e for e in inv if e["nombre"] not in respetar and e["estable"] and not self._es_manual(e)]
+        if not pendientes:
+            return []
+        conocidos = {Path(n).stem for n in [*apartados, *(e["nombre"] for e in inv)]}
+        artistas, hechas, cambiado = artistas_de(sorted(conocidos)), [], False
+        for e in pendientes:
+            if self._stop.is_set():
+                break
+            ruta = e["ruta"]
+            etiqueta = self._etiqueta(ruta) if len(trocear(ruta.stem)) < 2 else None
+            nuevo = estandar(ruta.stem, artistas, etiqueta) + ruta.suffix.lower()
+            if nuevo == ruta.name:
+                continue
+            destino = ruta.with_name(nuevo)
+            if destino.exists() and nuevo.casefold() != ruta.name.casefold():
+                # Ya hay una con ese nombre. Si es la misma canción («… - copia»), la copia sale de la biblioteca
+                # (a cuarentena, recuperable); si es otra versión, se queda como está.
+                if self._misma_cancion(ruta, destino):
+                    self._fase = f"apartando la copia {ruta.name[:50]}"
+                    r = self._mover_a_cuarentena(ruta, "duplicados", f"copia de {destino.name}", {"conservado": destino.name})
+                    if r:
+                        self._heredar_aprendizaje(ruta, destino)
+                        hechas.append({"accion": "cuarentena", "archivo": ruta.name, "motivo": r["motivo"]})
+                continue
+            if not self._renombrar(ruta, destino):
+                continue                                          # está sonando: se hará en otra vuelta
+            hechas.append({"accion": "renombrada", "archivo": ruta.name, "nuevo": nuevo, "motivo": "nombre estándar"})
+            with self._mutex:
+                self._nombres.setdefault("hechos", []).append({"de": ruta.name, "a": nuevo, "fecha": _iso()})
+                cambiado = True
+        if cambiado:
+            with self._mutex:
+                self._guardar_nombres()
+        return hechas
+    def _heredar_aprendizaje(self, quitada: Path, conservada: Path) -> None:
+        """Lo que el reproductor aprendió de la copia apartada (escuchas, ♥) pasa a la canción que se queda."""
+        fusionar = getattr(self._rep, "fusionar_aprendizaje", None)
+        if not callable(fusionar):
+            return
+        try:
+            if fusionar(quitada, conservada):
+                self._log.info(f"Lo aprendido de {quitada.name} pasa a {conservada.name}.")
+        except Exception as ex:
+            self._log.warning(f"No se pudo pasar lo aprendido de {quitada.name}: {ex}")
+    def _misma_cancion(self, a: Path, b: Path) -> bool:
+        """True si dos archivos son la misma canción: el mismo contenido o, con FFmpeg, la misma duración (±2 s)."""
+        try:
+            if a.stat().st_size == b.stat().st_size:
+                ha = self._huella(a)
+                if ha and ha == self._huella(b):
+                    return True
+        except OSError:
+            return False
+        self._buscar_ffmpeg()
+        da, db = self._duracion(a), self._duracion(b)
+        return bool(da and db and abs(da - db) <= 2.0)
+    def _renombrar(self, ruta: Path, destino: Path) -> bool:
+        """Cambia el nombre en el disco y en todo lo que lo recuerda. No toca la canción que suena."""
+        clave, nueva = _clave(ruta), _clave(destino)
+        if self._abierto_por_otro(ruta):
+            return False
+        cambiar = getattr(self._rep, "renombrar_cancion", None)
+        try:
+            if callable(cambiar):
+                if not cambiar(ruta, destino):
+                    return False
+            else:
+                if clave in self._protegidos(historial=False):
+                    return False
+                os.rename(ruta, destino)
+        except OSError as ex:
+            self._log.warning(f"No se pudo renombrar {ruta.name}: {ex}")
+            return False
+        with self._mutex:
+            for tabla in (self._cache, self._contenido, self._restaurados, self._sin_arreglo):
+                if clave in tabla:
+                    tabla[nueva] = tabla.pop(clave)
+            tocado = False
+            for m in self._manifiesto:                            # quién conserva a quién
+                for campo in ("reparado_como", "conservado"):
+                    if m.get(campo) == ruta.name:
+                        m[campo], tocado = destino.name, True
+            if tocado:
+                self._guardar_manifiesto()
+        self._log.info(f"Renombrada: {ruta.name} → {destino.name}")
+        if callable(self.al_renombrar):
+            try:
+                self.al_renombrar(ruta.name, destino.name)
+            except Exception as ex:
+                self._log.warning(f"No se pudo avisar del nombre nuevo: {ex}")
+        return True
+    def pedir_nombres(self) -> None:
+        """Vuelve a mirar todos los nombres, menos los que eligió el usuario."""
+        with self._mutex:
+            self._nombres["hechos"] = []
+            self._guardar_nombres()
+        self.cfg.estandarizar_nombres = True
+        self.escanear_ahora()
+    def deshacer_nombres(self) -> int:
+        """Devuelve los nombres de antes y ya no los vuelve a cambiar. Devuelve cuántos."""
+        n = 0
+        with self._mutex:
+            hechos = list(self._nombres.get("hechos", []))
+        quedan = []
+        for h in reversed(hechos):
+            actual, antes = self.carpeta / h["a"], self.carpeta / h["de"]
+            if actual.is_file() and not antes.exists() and self._renombrar(actual, antes):
+                n += 1
+                self.respetar_nombre(h["de"])
+            elif actual.is_file():
+                quedan.append(h)
+        with self._mutex:
+            self._nombres["hechos"] = quedan[::-1]
+            self._guardar_nombres()
+        return n
+    # ------------------------------------------------------------ plazos: nada se borra sin confirmación
+    def vencidos(self) -> list:
+        """Lo que ya cumplió su plazo en la papelera o la cuarentena y espera que el usuario confirme el borrado."""
+        ahora, salida = time.time(), []
+        with self._mutex:
+            for e in self._manifiesto:
+                dias = self._dias_plan(e) if self._vigente(e) else None
+                if dias is None or e.get("ts", ahora) + dias * 86400 > ahora:
+                    continue
+                if e.get("categoria") == "duplicados" and not (self.carpeta / str(e.get("conservado", ""))).is_file():
+                    continue
+                salida.append(dict(e))
+        return salida + [e for e in self.archivos_borrados() if e["dias"] is not None and e["dias"] <= 0]
+    def apartados(self) -> list:
+        """Todo lo apartado, con lo que la ventana PAPELERA y la voz necesitan saber. Cada cosa lleva UNA sección."""
+        from utilidades import explorador_archivos as ex
+        ahora, salida = time.time(), []
+        with self._mutex:
+            for e in self._manifiesto:
+                if not self._vigente(e):
+                    continue
+                dias = self._dias_plan(e)
+                salida.append({**e, "unica": self._es_unica_copia(e),
+                               "dias": None if dias is None else round((e.get("ts", ahora) + dias * 86400 - ahora) / 86400, 1)})
+        salida = [self._con_veredicto(e) for e in salida + self.archivos_borrados()]
+        for e in salida:
+            e["sola"] = self._sola_copia(e)
+            e["seccion"] = ex.seccion_de_papelera(e)
+        return sorted(salida, key=lambda x: -x.get("ts", 0))
+    def _sola_copia(self, e: dict) -> bool:
+        """True si borrarlo lo pierde para siempre: no queda otra copia igual en la biblioteca ni en su carpeta."""
+        cat = e.get("categoria")
+        if cat in ("papelera", "archivo"):
+            return not e.get("copia")                 # lo suyo: sola si no hay otra igual (lo mira _cuidar_papelera)
+        if cat == "duplicados":                       # su original ya no está: lo que queda es lo único
+            return not (self.carpeta / str(e.get("conservado", ""))).is_file()
+        if cat in ("adulterados", "danados"):         # sin reparar, o reparado pero su MP3 ya no está: único
+            return not e.get("reparado") or not (self.carpeta / str(e.get("reparado_como") or "")).is_file()
+        return True                                   # formato no compatible: no hay otra copia suya
+    # ------------------------------------------------------------ la papelera del usuario
+    # Lo que usted borra (canciones y cualquier otro archivo de ENTORNO) también lo cuida el supervisor: lleva su plazo, comprueba
+    # si está dañado y busca si queda otra copia igual. Así se sabe qué se puede borrar tranquilo y qué se perdería.
+    ARCHIVO_PAPELERA = "papelera.json"
+    MAXIMO_COMPARAR = 300 * 1024 * 1024
+    def _base(self) -> Path:
+        return self.dir_datos.parent.parent
+    def archivos_borrados(self) -> list:
+        """Los archivos y carpetas borrados desde ENTORNO, con la misma forma que el resto. Su id empieza por «x:»."""
+        from utilidades import explorador_archivos as ex
+        dias = (self.cfg.plan_eliminacion or {}).get("papelera")
+        return [{**e, "id": "x:" + e["ruta"].name, "categoria": "archivo", "unica": False, "clase": "carpeta" if e["ruta"].is_dir() else "archivo",
+                 "dias": None if dias is None else round((e["ts"] + float(dias) * 86400 - time.time()) / 86400, 1)} for e in ex.en_papelera(self._base())]
+    def _huella(self, ruta: Path) -> Optional[str]:
+        try:
+            h = hashlib.sha256()
+            with open(ruta, "rb") as f:
+                for bloque in iter(lambda: f.read(1 << 20), b""):
+                    if self._stop.is_set():
+                        return None
+                    h.update(bloque)
+            return h.hexdigest()
+        except OSError:
+            return None
+    def _cuidar_papelera(self) -> list:
+        """Da un veredicto a lo que aún no lo tiene: {"copia": dónde hay otra igual, "danado": bool}. Vuelve a mirar si la copia se fue."""
+        suyos = [(e["id"], self._ruta_en_cuarentena(e), "") for e in self.listar_cuarentena() if e.get("categoria") == "papelera"]
+        suyos += [(e["id"], e["ruta"], e.get("origen") or "") for e in self.archivos_borrados()]
+        antes, ahora, nuevos = self._veredictos, {}, []
+        for ident, ruta, origen in suyos:
+            v = antes.get(ident)
+            if v and (not v.get("copia") or Path(v["copia"]).is_file()):
+                ahora[ident] = v
+                continue
+            if ruta is None or not ruta.is_file() or self._stop.is_set():
+                continue                                          # una carpeta, o ya no está
+            tam = ruta.stat().st_size
+            carpetas = {self.carpeta, *([Path(origen).parent] if origen else [])}
+            iguales = [p for c in carpetas if c.is_dir() for p in c.iterdir() if p.is_file() and p.stat().st_size == tam]
+            suya = self._huella(ruta) if iguales and 0 < tam <= self.MAXIMO_COMPARAR else None
+            copia = next((str(p) for p in iguales if suya and self._huella(p) == suya), "")
+            danado = False
+            if ruta.suffix.lower() in REPRODUCIBLES:
+                try:
+                    with open(ruta, "rb") as f:
+                        danado = validar_estructura(f, tam, ruta.suffix.lower(), self.cfg.tamano_minimo_bytes)[0] == "danado"
+                except OSError:
+                    pass
+            ahora[ident] = {"copia": copia, "danado": danado}
+            nuevos.append({"accion": "papelera", "archivo": ruta.name, "motivo": "hay otra copia igual" if copia else "dañado" if danado else "sin copia"})
+        if ahora != antes:
+            self._veredictos = ahora
+            _escribir_json(self.dir_datos / self.ARCHIVO_PAPELERA, ahora)
+        return nuevos
+    def _con_veredicto(self, e: dict) -> dict:
+        v = self._veredictos.get(e["id"]) or {}
+        copia = v.get("copia") or ""
+        return {**e, "copia": Path(copia).name if copia and Path(copia).is_file() else "", "danado": bool(v.get("danado"))}
     def _dias_plan(self, entrada: dict) -> Optional[float]:
         cat = entrada.get("categoria")
+        if entrada.get("coherente") or self._es_unica_copia(entrada):
+            return None                          # un original sano, o la única copia: nunca se borra solo
         if cat == "adulterados":
             cat = "adulterados_reparados" if entrada.get("reparado") else "adulterados"
         dias = (self.cfg.plan_eliminacion or {}).get(cat)
@@ -1301,8 +1365,11 @@ class SupervisorBiblioteca:
                 self._guardar_manifiesto()
         return eliminados
     def eliminar_de_cuarentena(self, ids=None, categorias=None) -> int:
-        """Elimina YA de la cuarentena (orden explícita del usuario). Devuelve cuántos."""
-        n = 0
+        """Elimina YA de la cuarentena (orden explícita del usuario). Devuelve cuántos. Al vaciarla entera, las canciones
+        que solo existen ahí se quedan: para borrar una de esas hay que nombrarla (ids)."""
+        from utilidades import explorador_archivos as ex
+        suyos = self.archivos_borrados() if ids is not None or not categorias or "papelera" in categorias else []
+        n = ex.borrar_de_papelera(self._base(), [e["ruta"] for e in suyos if ids is None or e["id"] in ids])
         with self._mutex:
             for e in self._manifiesto:
                 if not self._vigente(e):
@@ -1310,6 +1377,8 @@ class SupervisorBiblioteca:
                 if ids is not None and e.get("id") not in ids:
                     continue
                 if categorias and e.get("categoria") not in categorias:
+                    continue
+                if ids is None and self._es_unica_copia(e):
                     continue
                 if self._eliminar_entrada(e, "orden del usuario"):
                     n += 1
@@ -1342,9 +1411,11 @@ class SupervisorBiblioteca:
     def _ciclo(self, motivo: str = "periodico", limpiar: Optional[set] = None) -> Optional[dict]:
         if not self._ciclo_lock.acquire(blocking=False):
             return None
+        self._fase = "revisando la biblioteca"
         try:
             return self._ciclo_interno(motivo, limpiar)
         finally:
+            self._fase = ""
             self._ciclo_lock.release()
     def _salud_de(self, e: dict) -> Optional[dict]:
         c = self._cache.get(e["clave"])
@@ -1364,14 +1435,24 @@ class SupervisorBiblioteca:
         with self._mutex:
             self._n_ciclos += 1
             n_ciclo = self._n_ciclos
+        omitidos, pendientes, acciones = [], [], []
+        # 0) Nombres primero: «Artista - Canción» se corrige al entrar, sin esperar a verificar cada canción.
+        renombradas = []
+        if self.cfg.estandarizar_nombres and self.cfg.modo == "cuarentena" and not limpiar:
+            self._fase = "ordenando los nombres"
+            renombradas = self._estandarizar_nombres()
+            acciones += renombradas
+            if renombradas:
+                inv = self._inventario() or []           # los nombres cambiaron: el resto del ciclo usa los nuevos
         soportados = [e for e in inv if e["clase"] == "soportado"]
         no_compat = [e for e in inv if e["clase"] == "no_compatible"]
-        omitidos, pendientes, acciones = [], [], []
         # 0) Adulterados: el contenido real no coincide con la extensión (p. ej. MP4 llamado .mp3).
         adulterados, reparaciones, claves_adulteradas = [], [], set()
         reparar = self.cfg.reparacion_automatica or bool(limpiar and "adulterados" in limpiar)
         conversiones = 0
-        for e in soportados + no_compat:
+        sin_convertir = []
+        otros = [e for e in inv if e["clase"] == "otro" and e["ext"] not in AJENAS]
+        for e in soportados + no_compat + otros:
             if self._stop.is_set():
                 return None
             if self._es_manual(e) or not e["estable"] or not self._apto(e["ruta"])[0]:
@@ -1380,11 +1461,15 @@ class SupervisorBiblioteca:
                     claves_adulteradas.add(e["clave"])
                 continue
             d = self._contenido_de(e)
-            if not d:
+            if not d or (e["clase"] == "otro" and (d["video"] or not d["audio"])):
+                continue                         # de lo desconocido solo interesa lo que por dentro es una canción
+            if self._sin_arreglo.get(e["clave"]) == tuple(e["fp"]):
+                sin_convertir.append(e["nombre"])   # ya se intentó y no se pudo: no se repite en cada vuelta
                 continue
             claves_adulteradas.add(e["clave"])
             convierte = not d["compatible"] and d["audio"]
             if reparar and not (convierte and conversiones >= self.cfg.max_conversiones_por_ciclo):
+                self._fase = f"{'convirtiendo' if convierte else 'corrigiendo'} {e['nombre'][:50]}"
                 self._latido()
                 resultado = self._reparar(e, d)
                 conversiones += convierte        # cuenta intentos: una conversión fallida también cuesta
@@ -1392,9 +1477,16 @@ class SupervisorBiblioteca:
                     reparaciones.append(resultado)
                     acciones.append(resultado)
                     continue
+            elif reparar:
+                self._solicitud = True           # quedan más por convertir: otra vuelta en seguida, sin esperar 5 minutos
             adulterados.append({"archivo": e["nombre"], "contenido": d["descripcion"],
                                 "extension": d["ext_actual"], "extension_correcta": d["ext_correcta"],
                                 "reproducible_al_corregir": d["compatible"]})
+        self._fase = "devolviendo canciones a la biblioteca" if self._rescate else self._fase
+        rescatadas = self._rescatar_pendientes()
+        self._fase = "comprobando cada canción"
+        reparaciones += rescatadas
+        acciones += rescatadas
         if reparaciones:
             inv = self._inventario() or []
             soportados = [e for e in inv if e["clase"] == "soportado"]
@@ -1459,6 +1551,7 @@ class SupervisorBiblioteca:
             informe_duplicados.append({"sha256": h, "conservar": conservar["nombre"],
                                        "duplicados": [e["nombre"] for e in g if e is not conservar]})
         # 4) Acciones (modo cuarentena o limpieza pedida; cada una revalida protección y estado).
+        sin_arreglo = []
         def mover(cat):
             return cat in limpiar if limpiar else True
         if self.cfg.modo == "cuarentena" or limpiar:
@@ -1469,8 +1562,15 @@ class SupervisorBiblioteca:
                     continue
                 confirmado = self._verificar(e)          # segunda comprobación independiente
                 if confirmado and confirmado["estado"] == "danado":
+                    self._fase = f"intentando salvar {e['nombre'][:50]}"
+                    salvada = self._recuperar(e, confirmado)
+                    if salvada:
+                        acciones.append(salvada)
+                        reparaciones.append(salvada)
+                        continue
                     r = self._mover_a_cuarentena(e["ruta"], "danados", "; ".join(confirmado["detalles"]) or "dañado")
                     if r:
+                        sin_arreglo.append(e["nombre"])
                         acciones.append({"accion": "cuarentena", "archivo": e["nombre"], "motivo": r["motivo"]})
             for h, g in (duplicados if mover("duplicados") else []):
                 conservar = self._elegir_conservar(g, self._protegidos(), self._claves_memoria(), self._es_manual)
@@ -1482,6 +1582,7 @@ class SupervisorBiblioteca:
                     r = self._mover_a_cuarentena(e["ruta"], "duplicados", f"duplicado exacto de {conservar['nombre']}",
                                                  {"sha256": h, "conservado": conservar["nombre"]})
                     if r:
+                        self._heredar_aprendizaje(e["ruta"], conservar["ruta"])
                         acciones.append({"accion": "cuarentena", "archivo": e["nombre"], "motivo": r["motivo"]})
             if (limpiar and "no_compatibles" in limpiar) or (not limpiar and self.cfg.mover_no_compatibles):
                 for e in no_compat:
@@ -1489,9 +1590,14 @@ class SupervisorBiblioteca:
                         r = self._mover_a_cuarentena(e["ruta"], "no_compatibles", f"formato {e['ext']} no compatible")
                         if r:
                             acciones.append({"accion": "cuarentena", "archivo": e["nombre"], "motivo": r["motivo"]})
+        if not limpiar:
+            self._fase = "cuidando la papelera"
+            acciones += self._cuidar_papelera()
         acciones.extend(self._ejecutar_plan_eliminacion())
         self._purgar_cuarentena()
-        # 5) Persistencia e informe.
+        # 6) Persistencia e informe.
+        with self._mutex:
+            self._sin_contar = (self._sin_contar + [{"accion": a.get("accion")} for a in acciones])[-2000:]
         vivos = {e["clave"] for e in inv}
         for k in [k for k in self._cache if k not in vivos]:
             del self._cache[k]
@@ -1511,7 +1617,8 @@ class SupervisorBiblioteca:
             "danados": [{"archivo": e["nombre"], "detalles": s["detalles"]} for e, s in danados],
             "advertencias": advertencias, "duplicados": informe_duplicados, "posibles_duplicados": posibles,
             "no_compatibles": [e["nombre"] for e in no_compat if e["clave"] not in claves_adulteradas],
-            "adulterados": adulterados, "reparaciones": reparaciones,
+            "adulterados": adulterados, "reparaciones": reparaciones, "sin_convertir": sin_convertir,
+            "renombradas": renombradas, "sin_arreglo": sin_arreglo,
             "omitidos_por_uso": omitidos, "pendientes_de_estabilidad": pendientes, "acciones": acciones,
         }
         with self._mutex:
@@ -1549,11 +1656,13 @@ class SupervisorBiblioteca:
                         motivo = "inicial"
                     elif firma is not None and firma != self._firma_ciclo and firma == firma_previa:
                         motivo = "cambios en la biblioteca"
+                    elif self._reintento_t is not None and ahora >= self._reintento_t:
+                        motivo = "archivos recién estables"
                     elif ahora - self._ultimo_ciclo_t >= self.cfg.intervalo_ciclo:
                         motivo = "periódico"
                     firma_previa = firma
                     if motivo:
-                        self._firma_ciclo = firma
+                        self._firma_ciclo, self._reintento_t = firma, None
                         informe = None
                         try:
                             informe = self._ciclo(motivo, limpiar)
@@ -1566,6 +1675,7 @@ class SupervisorBiblioteca:
                                     "acciones": list((informe or {}).get("acciones", [])),
                                     "omitidos_por_uso": len((informe or {}).get("omitidos_por_uso", []))})
                         self._ultimo_ciclo_t = time.monotonic()
+                        self._reintento_t = self._cuando_estable(firma)
                         errores = 0
                 except Exception:
                     errores += 1

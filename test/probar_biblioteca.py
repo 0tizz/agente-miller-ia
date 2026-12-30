@@ -8,8 +8,8 @@ RAIZ = _Path(__file__).resolve().parent.parent
 if str(RAIZ) not in _sys.path:
     _sys.path.insert(0, str(RAIZ))
 
-from interfaz import tarjeta_cancion as t  # noqa: E402
-from interfaz import acciones_audio as a  # noqa: E402
+from interfaz import entorno as t  # noqa: E402
+from interfaz import musica as a  # noqa: E402
 
 fallos = 0
 
@@ -64,15 +64,13 @@ CANCION = {"nombre": "a.mp3", "ruta": _Path("audios/a.mp3"), "carpeta": False}
 CARPETA = {"nombre": "discos", "ruta": _Path("audios/discos"), "carpeta": True}
 
 # ---------------------------------------------------------------- plantilla de tarjeta (sin ventana)
-comprobar("canción: reproducir, cola, copiar y papelera",
-          [c for c, _ in t.botones_de(CANCION)] == ["reproducir", "cola", "copiar", "papelera"])
-comprobar("carpeta: solo abrir", t.botones_de(CARPETA) == (("abrir", "Abrir"),))
-comprobar("cola sin canción en ella dice A la cola", t.texto_boton_cola(None) == "A la cola")
-comprobar("cola con canción en ella dice Quitar cola", t.texto_boton_cola(2) == "Quitar cola")
-comprobar("el botón de cola cambia con la cola",
-          dict(t.botones_de(CANCION, 3))["cola"] == "Quitar cola")
+comprobar("canción: abajo solo Reproducir", [c for c, _ in t.botones_de(CANCION)] == ["reproducir"])
+comprobar("canción: junto al corazón, cola y papelera", t.iconos_de(CANCION) == ("cola", "papelera"))
+comprobar("carpeta: solo abrir y sin iconos", t.botones_de(CARPETA) == (("abrir", "Abrir"),) and t.iconos_de(CARPETA) == ())
+comprobar("fuera de la cola el icono es +", t.texto_boton_cola(None) == "+")
+comprobar("en la cola el icono es −", t.texto_boton_cola(2) == "−")
 comprobar("insignias: sonando y puesto en la cola",
-          t.insignias({"sonando": True, "en_cola": 4}) == ["SONANDO", "COLA 4"])
+          t.insignias({"sonando": True, "en_cola": 4}) == ["SONANDO", "EN COLA 4"])
 comprobar("insignias vacías si no suena ni está en cola", t.insignias({}) == [])
 
 # ---------------------------------------------------------------- acciones de la biblioteca
@@ -131,7 +129,7 @@ acc_i.informar_texto("hola")
 comprobar("el texto vacío no se informa y el resto sí", recibidas == ["hola"])
 
 # ---------------------------------------------------------------- selección y clasificación en el explorador
-from interfaz import explorador as explorador_mod  # noqa: E402
+from interfaz import entorno as explorador_mod  # noqa: E402
 
 
 class Gancho:
@@ -184,7 +182,7 @@ comprobar("la tarjeta sabe su puesto en la cola", info["en_cola"] == 1 and info[
 comprobar("la canción que suena se marca", vista._info_tarjeta(e1)["sonando"] is True)
 acciones = vista._acciones_de(e1)
 comprobar("cada tarjeta trae sus acciones",
-          set(acciones) == {"reproducir", "cola", "copiar", "papelera", "abrir", "doble", "seleccionar", "menu", "rueda"})
+          set(acciones) == {"reproducir", "cola", "me_gusta", "papelera", "abrir", "doble", "seleccionar", "menu"})
 
 # ---------------------------------------------------------------- actualización en sitio y transición
 comprobar("mezclar en el punto medio", t.mezclar("#000000", "#ffffff", 0.5) == "#808080")
@@ -197,18 +195,29 @@ class Etiqueta:
         self.__dict__.update(kw)
 
 
-tarjeta_falsa = Falso(partes={"cola": Etiqueta(), "insignia": Etiqueta()})
+def pintar_falso(datos):
+    tarjeta_falsa.partes["insignia"].configure(text="  ".join(t.insignias(datos)))
+
+
+tarjeta_falsa = Falso(partes={"cola": Etiqueta(), "insignia": Etiqueta()}, pintar_insignias=pintar_falso)
 comprobar("primera actualización no cuenta como cambio de cola",
-          t.actualizar(tarjeta_falsa, {"en_cola": None, "sonando": False}) is False)
+          t.actualizar_tarjeta(tarjeta_falsa, {"en_cola": None, "sonando": False}) is False)
 comprobar("entrar en la cola se detecta como cambio",
-          t.actualizar(tarjeta_falsa, {"en_cola": 2, "sonando": False}) is True)
-comprobar("el botón pasa a Quitar cola sin recrear la tarjeta", tarjeta_falsa.partes["cola"].text == "Quitar cola")
-comprobar("la insignia muestra su puesto", tarjeta_falsa.partes["insignia"].text == "COLA 2")
+          t.actualizar_tarjeta(tarjeta_falsa, {"en_cola": 2, "sonando": False}) is True)
+comprobar("el icono pasa a − sin recrear la tarjeta", tarjeta_falsa.partes["cola"].text == "−")
+comprobar("la insignia muestra su puesto", tarjeta_falsa.partes["insignia"].text == "EN COLA 2")
 comprobar("sin cambio de cola no hay transición",
-          t.actualizar(tarjeta_falsa, {"en_cola": 2, "sonando": True}) is False)
-comprobar("al sonar aparece SONANDO", tarjeta_falsa.partes["insignia"].text == "SONANDO  COLA 2")
-comprobar("salir de la cola se detecta", t.actualizar(tarjeta_falsa, {"en_cola": None, "sonando": True}) is True)
-comprobar("y el botón vuelve a A la cola", tarjeta_falsa.partes["cola"].text == "A la cola")
+          t.actualizar_tarjeta(tarjeta_falsa, {"en_cola": 2, "sonando": True}) is False)
+comprobar("al sonar aparece SONANDO", tarjeta_falsa.partes["insignia"].text == "SONANDO  EN COLA 2")
+comprobar("salir de la cola se detecta", t.actualizar_tarjeta(tarjeta_falsa, {"en_cola": None, "sonando": True}) is True)
+comprobar("y el icono vuelve a +", tarjeta_falsa.partes["cola"].text == "+")
+
+comprobar("la tarjeta quita la extensión", t._nombre_tarjeta({"nombre": "Artista - Tema.mp3"}) == "Artista - Tema")
+comprobar("una carpeta conserva su nombre tal cual", t._nombre_tarjeta({"nombre": "Disco 2.0", "carpeta": True}) == "Disco 2.0")
+_largo = t._nombre_tarjeta({"nombre": "Joan Sebastian - " + "palabra " * 20 + ".mp3"})
+comprobar("el nombre largo se corta con «…» y cabe en el límite", _largo.endswith("…") and len(_largo) <= t.configuracion.TARJETA_NOMBRE_MAX)
+comprobar("la insignia de color pasa a su propia fila (EN COLA lleva el puesto)",
+          t._texto_insignia({"en_cola": 3}) == "EN COLA 3")
 
 print("TODO OK" if fallos == 0 else f"{fallos} FALLO(S)")
 if fallos:

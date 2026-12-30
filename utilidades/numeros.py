@@ -1,6 +1,7 @@
 """MILLER · Números dichos en palabras ("treinta y dos", "mil doscientos") convertidos a cifras."""
 import re
-import unicodedata
+
+from utilidades.texto import plano
 
 UNIDADES = {"cero": 0, "un": 1, "uno": 1, "una": 1, "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5, "seis": 6,
             "siete": 7, "ocho": 8, "nueve": 9, "diez": 10, "once": 11, "doce": 12, "trece": 13, "catorce": 14,
@@ -14,12 +15,6 @@ CENTENAS = {"cien": 100, "ciento": 100, "doscientos": 200, "doscientas": 200, "t
             "novecientos": 900, "novecientas": 900}
 MULTIPLOS = {"mil": 1000, "millon": 1_000_000, "millones": 1_000_000}
 NUMERICAS = set(UNIDADES) | set(DECENAS) | set(CENTENAS) | set(MULTIPLOS)
-
-
-def plano(texto):
-    texto = unicodedata.normalize("NFD", str(texto or "").lower())
-    texto = "".join(c for c in texto if unicodedata.category(c) != "Mn")
-    return re.sub(r"\s+", " ", texto).strip()
 
 
 def _valor(palabras):
@@ -39,6 +34,15 @@ def _valor(palabras):
             total = (total + (grupo or 1)) * 1_000_000
             grupo = 0
     return total + grupo
+
+
+def multiplos_en_cifras(texto):
+    """«45 mil» → «45000», «2,5 millones» → «2500000»: cifras seguidas de mil o millones (lo dicho en palabras lo
+    resuelve palabras_a_numeros). La usan los gastos y los problemas."""
+    def _por(factor):
+        return lambda m: str(int(round(float(m.group(1).replace(",", ".")) * factor)))
+    t = re.sub(r"\b(\d+(?:[.,]\d+)?)\s+mil\b", _por(1000), str(texto or ""))
+    return re.sub(r"\b(\d+(?:[.,]\d+)?)\s+millon(?:es)?\b", _por(1_000_000), t)
 
 
 def palabras_a_numeros(texto, unir_y=True):

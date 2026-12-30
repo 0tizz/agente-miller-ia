@@ -41,7 +41,7 @@ audios.mkdir()
 try:
     crear_wav(audios / "Sana.wav")
     shutil.copy2(audios / "Sana.wav", audios / "Sana copia.wav")
-    (audios / "Rota.mp3").write_bytes(os.urandom(4000))
+    (audios / "Rota.mp3").write_bytes(b"ID3" + bytes(7) + b"\xff\xfb\x90\x00" + b"no es audio " * 330)   # fijo: antes era azar y a veces parecía audio
     crear_wav(audios / "Disfrazada.mp3", frecuencia=660)
     ffmpeg = buscar_ffmpeg()
     if ffmpeg:

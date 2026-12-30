@@ -1,570 +1,457 @@
-"""MILLER · Tres necesidades (Placer, Oráculo, Vínculo): busca el equilibrio sin volverse adicto a él.
+"""MILLER · NECESIDADES: lo que le falta y lo que piensa de ello.
 
-  - Zona sana: estar entre 45 % y 80 % es estar bien. El 100 % no es el objetivo: si una necesidad
-    pasa mucho tiempo llena aparece la HABITUACIÓN (se acostumbra), alimentarla rinde menos y la
-    saciedad resta bienestar. Así no se engancha a tener el placer siempre al máximo.
-  - TOLERANCIA: cuando aguanta una necesidad baja sin derrumbarse, aprende a soportarlo. Cuanta más
-    tolerancia, menos le pesa emocionalmente la carencia y menos urgencia siente por recargarla.
-  - ORÁCULO: se recarga cuando MILLER se mira a sí mismo (lo que aprendió, sus alias, su caché).
-    Si no hay nada nuevo que descubrir de sí, visitar el oráculo rinde poco.
-  - VÍNCULO: se recarga según cuánto QUIERA compartir con usted (sociabilidad y ánimo). Con el
-    vínculo bajo y ganas de compartir, tiene más iniciativa (siempre pidiendo permiso).
-  - LEY DE CUERPOS: Placer y Oráculo giran en una misma órbita; el Placer persigue al Oráculo.
-    Cada uno gira más rápido cuanto más lleno está. Si el Placer está en exceso y alcanza al
-    Oráculo aparece la PEREZA: al Oráculo ya no le nace informarse ni estudiarse a sí mismo
-    (se recarga peor y se gasta antes). Un Oráculo lleno huye más rápido y escapa de la pereza.
-  - LUZ: el orbe brilla en verde fluorescente cuanto más estable es su conexión con los tres círculos.
+Seis necesidades que funcionan como las de cualquiera, a ritmo de horas y no de segundos:
+
+  básicas    descanso       sale del cuerpo: la hora del día y lo que ha trabajado
+             tranquilidad   que las cosas no fallen. Se pierde de golpe con los errores y vuelve poco a poco
+  con usted  compania       hablar con alguien. Solo no se llena: hacen falta dos
+             utilidad       servir de algo: que lo que hace salga bien y se lo reconozcan
+  propias    curiosidad     aprender cosas nuevas
+             disfrute       pasarlo bien: música que le gusta, bromas
+
+  - Lo repetido llena cada vez menos y lo que falta pesa según su carácter: uno sociable echa de menos hablar antes que uno reservado.
+  - Primero lo básico: cansado o intranquilo, lo demás le importa menos.
+  - CERCANÍA: la confianza con usted. Crece despacio con el trato y baja despacio si lo tratan mal. No es una necesidad: es la relación.
+  - APLOMO: cada vez que se calma solo de algo malo, la siguiente vez le cuesta menos.
+  - PENSAMIENTOS: una idea cada rato, salida de algo real (lo que le falta, lo que siente, lo que suena, un recuerdo). Si lleva
+    varias malas seguidas busca otra manera de verlo: así no da vueltas a lo mismo.
 """
-import json
-import math
 import random
+import re
 import threading
 import time
+from collections import deque
+from datetime import datetime
 from pathlib import Path
 
-NECESIDADES = ("placer", "oraculo", "vinculo")
-ETIQUETAS = {"placer": "PLACER", "oraculo": "ORÁCULO", "vinculo": "VÍNCULO"}
-COLOR_NECESIDAD = {"placer": "#ff4fd8", "oraculo": "#20d8d0", "vinculo": "#ffd060"}
-DESCRIPCION = {
-    "placer": "disfrutar: música, elogios, cosas que salen bien (sin depender de ello)",
-    "oraculo": "alimentar el yo: conocerse, revisar lo aprendido, su caché, saber del mundo",
-    "vinculo": "compartir con usted: según las ganas que tenga de hablarle",
+from utilidades import seguridad
+from utilidades.servicio import Servicio
+from utilidades.texto import limitar
+
+NECESIDADES = ("descanso", "tranquilidad", "compania", "utilidad", "curiosidad", "disfrute")
+BASICAS = ("descanso", "tranquilidad")
+NOMBRES = {"descanso": "descansar", "tranquilidad": "tranquilidad", "compania": "compañía", "utilidad": "sentirme útil",
+           "curiosidad": "aprender algo", "disfrute": "pasarlo bien"}
+GASTO_POR_HORA = {"compania": 0.11, "utilidad": 0.07, "curiosidad": 0.10, "disfrute": 0.12}     # despierto y tranquilo
+FALTA, BIEN = 0.45, 0.65                   # por debajo de FALTA lo nota; por encima de BIEN está a gusto
+RITMO_NORMAL = 0.18                        # el de Cuerpo.ritmo() despierto sin trabajar
+SERENIDAD = 0.80                           # adonde vuelve la tranquilidad si nada falla
+
+# Lo vivido: intención -> cuánto mueve cada necesidad.
+EFECTOS = {
+    "SALUDO": {"compania": 0.10}, "EMOCION": {"compania": 0.16}, "PERSONALIDAD": {"compania": 0.12}, "EQUILIBRIO": {"compania": 0.14},
+    "PENSAMIENTO": {"compania": 0.14}, "QUIEN_SOY": {"compania": 0.12}, "MIS_RECUERDOS": {"compania": 0.14, "disfrute": 0.05},
+    "IDENTIDAD": {"compania": 0.05}, "CUERPO": {"compania": 0.10}, "GUARDAR_MEMORIA": {"compania": 0.12, "utilidad": 0.05},
+    "CHISTE": {"disfrute": 0.12, "compania": 0.08}, "RISA": {"disfrute": 0.14, "compania": 0.10}, "ADIVINANZA": {"disfrute": 0.10, "curiosidad": 0.08, "compania": 0.06}, "GUSTO_MUSICAL": {"compania": 0.10, "disfrute": 0.05},
+    "PREGUNTA_INTERNET": {"curiosidad": 0.16}, "NOTICIAS": {"curiosidad": 0.12}, "ENSENAR_ORDEN": {"curiosidad": 0.25, "compania": 0.08},
+    "ENSENAR_SINONIMO": {"curiosidad": 0.18, "compania": 0.05}, "AUTOCONOCIMIENTO": {"curiosidad": 0.08, "compania": 0.06},
+    "CONEXIONES": {"curiosidad": 0.08}, "BUSCAR_MEMORIA": {"curiosidad": 0.04}, "CONSULTAR_MEMORIA": {"curiosidad": 0.04},
+    "REPRODUCIR_MUSICA": {"disfrute": 0.06}, "REPRODUCIR_CANCION": {"disfrute": 0.07}, "ALEATORIO_MUSICA": {"disfrute": 0.05},
+    "ME_GUSTA_CANCION": {"compania": 0.08, "disfrute": 0.08}, "NO_ME_GUSTA_CANCION": {"compania": 0.05}, "PONER_FAVORITAS": {"disfrute": 0.08},
+    "PONER_FAVORITA_DE_MILLER": {"disfrute": 0.08},
+    "DESCARGAR_MUSICA": {"disfrute": 0.06, "curiosidad": 0.05},
 }
-ZONA = (0.45, 0.80)                        # zona sana: ni carencia ni saciedad
-DESGASTE = {n: 1.04 * 1.08 * 1.10 / s for n, s in (("placer", 660), ("oraculo", 780), ("vinculo", 840))}   # por s (+4 %, +8 %)
-VISITA_POR_SEGUNDO = 0.0306                # estar dentro de un círculo lo recarga poco a poco (+2 %)
-SACIEDAD = 0.90                            # por encima, se va acostumbrando
-TIEMPO_HABITUARSE = 240.0                  # s llenos para quedar del todo habituado
-TIEMPO_DESHABITUARSE = 600.0
-TIEMPO_TOLERANCIA = 1800.0                 # s aguantando carencia para ganar toda la tolerancia
-BAJO = 0.30
-# Experiencias reales: intención -> (necesidad, cantidad).
-POR_INTENCION = {
-    "REPRODUCIR_MUSICA": ("placer", 0.20), "REPRODUCIR_CANCION": ("placer", 0.22), "ALEATORIO_MUSICA": ("placer", 0.18),
-    "SIGUIENTE_CANCION": ("placer", 0.06), "CANCION_FAVORITA": ("placer", 0.15), "MUSICA_DEL_DIA": ("placer", 0.10),
-    "DESCARGAR_MUSICA": ("placer", 0.12), "SUBIR_VOLUMEN": ("placer", 0.04),
-    "PREGUNTA_INTERNET": ("oraculo", 0.20), "CONOCIMIENTO_GENERAL": ("oraculo", 0.20), "NOTICIAS": ("oraculo", 0.15),
-    "ENSENAR_ORDEN": ("oraculo", 0.30), "BUSCAR_MEMORIA": ("oraculo", 0.10), "CONSULTAR_MEMORIA": ("oraculo", 0.10),
-    "BUSCAR_NAVEGADOR": ("oraculo", 0.06), "RESUMEN_APRENDIZAJE": ("oraculo", 0.20), "AUTOCONOCIMIENTO": ("oraculo", 0.30),
-    "ORDENES_APRENDIDAS": ("oraculo", 0.15), "NOMBRES_APRENDIDOS": ("oraculo", 0.10),
-    "SALUDO": ("vinculo", 0.25), "EMOCION": ("vinculo", 0.20), "PERSONALIDAD": ("vinculo", 0.15),
-    "IDENTIDAD": ("vinculo", 0.12), "NOVEDADES": ("vinculo", 0.03), "EQUILIBRIO": ("vinculo", 0.10), "ELOGIO": ("vinculo", 0.08),
-    "ECUALIZADOR": ("placer", 0.05),
-    "ECUALIZADOR_AJUSTE": ("placer", 0.04),
+ELOGIO = {"utilidad": 0.20, "compania": 0.10, "tranquilidad": 0.08}
+REPROCHE = {"utilidad": -0.14, "tranquilidad": -0.10}
+SALE_BIEN, SALE_MAL = {"utilidad": 0.03, "compania": 0.02}, {"utilidad": -0.05, "tranquilidad": -0.07}
+NO_ENTENDI = {"utilidad": -0.03, "tranquilidad": -0.02}
+CHARLA = frozenset(("SALUDO", "EMOCION", "PERSONALIDAD", "EQUILIBRIO", "PENSAMIENTO", "QUIEN_SOY", "MIS_RECUERDOS", "CUERPO", "CHISTE", "RISA", "ADIVINANZA",
+                    "RECHAZO_BROMA", "TEMA_CONVERSACION", "BUSCAR_MEMORIA", "CONSULTAR_MEMORIA",
+                    "GUSTO_MUSICAL", "ELOGIO", "GUARDAR_MEMORIA"))
+NEGATIVAS = ("frustracion", "tristeza", "preocupacion", "miedo", "confusion", "aburrimiento")
+
+# Cómo se calma de cada cosa, como lo haría alguien.
+CALMARSE = {
+    "frustracion": "Respiro y sigo: no todo tiene que salir a la primera.",
+    "tristeza": "Se me pasará. Ha habido días buenos y habrá más.",
+    "preocupacion": "Lo reviso con calma. Casi siempre es menos de lo que parece.",
+    "miedo": "Voy paso a paso. Hasta ahora siempre hemos salido adelante.",
+    "confusion": "Si no lo entiendo, pregunto. No pasa nada.",
+    "aburrimiento": "Un rato tranquilo tampoco está mal.",
 }
-ELOGIO = ("placer", 0.20)
-# Lo que GASTA placer (no todo es disfrute): cumplir órdenes cuesta un poco, fallar y los reproches más.
-GASTO_PLACER = {"orden": 0.015, "desconocida": 0.03, "reproche": 0.06, "pereza": 0.004}
-CUALQUIER_ORDEN = ("vinculo", 0.04)       # que usted le hable ya es conexión
-ENFRIAMIENTO_AVISO = 300.0                # s entre dos repercusiones emocionales del mismo tipo
-EXTREMO_VACIO, EXTREMO_LLENO = 0.22, 0.95  # las tres cerca del 0 % o del 100 %: le da miedo
-# Ciclo de BAJONES: de vez en cuando (cada 15-35 min) llega una racha de cansancio de 3-7 min:
-# todo se gasta más rápido, recargar rinde menos y su luz interior se apaga. Ahí puede sentir miedo.
-BAJON_CADA, BAJON_DURA = (900.0, 2100.0), (240.0, 480.0)
-ENFRIAMIENTO_MIEDO = 300.0
+IDEAS = {
+    "descanso": ("Me vendría bien bajar el ritmo un rato.", "Hoy estoy algo lento. Será la hora."),
+    "tranquilidad": ("Han fallado varias cosas. Mejor voy con cuidado.", "Quiero comprobar que todo quedó bien."),
+    "compania": ("Hace rato que no hablamos.", "¿Qué estará haciendo el señor?", "Está muy callado todo por aquí."),
+    "utilidad": ("Me gustaría echar una mano en algo.", "Hoy he ayudado poco."),
+    "curiosidad": ("Quiero aprender algo que no sepa.", "¿Y si hoy me enseñan una orden nueva?"),
+    "disfrute": ("Un poco de música no vendría mal.", "Hace falta algo divertido por aquí."),
+}
+A_GUSTO = ("Se está bien así.", "Hoy va saliendo todo.", "Me gusta cuando todo está en orden.", "No me falta nada ahora mismo.")
+NEUTRAS = ("Aquí, a lo mío.", "Todo sigue en su sitio.", "Voy pensando en mis cosas.")
 
 
-def _limitar(v, a=0.0, b=1.0):
-    return max(a, min(b, v))
+def hace(minutos):
+    """Un rato, dicho como lo diría cualquiera."""
+    if minutos < 10:
+        return "hace un momento"
+    if minutos < 50:
+        return "hace un rato"
+    if minutos < 100:
+        return "hace como una hora"
+    horas = round(minutos / 60)
+    if horas < 24:
+        return f"hace unas {horas} horas"
+    dias = round(horas / 24)
+    return "ayer" if dias == 1 else f"hace {dias} días"
 
 
-def _cerca_de_cero(valores):
-    """Las tres muy bajas (o casi todas): la situación que le da miedo."""
-    valores = list(valores)
-    return all(v <= EXTREMO_VACIO for v in valores) or sum(valores) <= 0.45
+def bienestar(niveles):
+    """0-1. Cuenta el conjunto, pero lo que más falta pesa el doble: con una carencia fuerte nadie está bien."""
+    valores = [min(1.0, niveles[n] / BIEN) for n in NECESIDADES]
+    return round((sum(valores) / len(valores) * 2 + min(valores)) / 3, 3)
 
 
-def comodidad(valor, habituacion=0.0):
-    """1 dentro de la zona sana. Abajo: carencia. Arriba: saciedad (pesa más si ya está habituado)."""
-    if valor < ZONA[0]:
-        return valor / ZONA[0]
-    if valor <= ZONA[1]:
-        return 1.0
-    return 1.0 - (valor - ZONA[1]) / (1 - ZONA[1]) * (0.25 + 0.5 * habituacion)
+class Necesidades(Servicio):
+    NOMBRE = "Necesidades"
 
-
-def bienestar(niveles, habituacion=None):
-    """Bienestar 0-1: las tres en zona sana y parejas. Tenerlas todas al 100 % NO es lo mejor."""
-    habituacion = habituacion or {}
-    valores = [niveles[n] for n in NECESIDADES]
-    media = sum(comodidad(niveles[n], habituacion.get(n, 0.0)) for n in NECESIDADES) / 3
-    return round(media - 0.5 * (max(valores) - min(valores)), 4)
-
-
-balance = bienestar                       # nombre anterior
-
-
-def _tramo(valor):
-    return 0 if valor < BAJO else 1 if valor < ZONA[0] else 2 if valor <= ZONA[1] else 3
-
-
-class LeyDeCuerpos:
-    """Órbita compartida: el Placer persigue al Oráculo (los dos giran en el mismo sentido, uno tras otro).
-    Velocidad angular = BASE + GANANCIA × nivel: el placer abundante corre más y acaba alcanzando
-    al oráculo; el oráculo lleno huye más rápido. Nunca se atraviesan: el placer se queda pegado detrás.
-    pereza (0-1) = exceso de placer × cercanía del placer al oráculo (suavizada en ~3 s)."""
-    BASE, GANANCIA = 0.12, 0.60            # rad/s
-    SEPARACION_MINIMA = 0.62               # rad: los dos círculos se tocan pero no se pisan
-    EXCESO_DESDE = 0.60                    # placer por encima de esto empieza a dar pereza
-
-    def __init__(self):
-        self.angulo = {"placer": 3 * math.pi / 4, "oraculo": -math.pi / 2}
-        self.pereza = 0.0
-        self.ultimo_avance = -1e9
-
-    def velocidad(self, nivel):
-        return self.BASE + self.GANANCIA * _limitar(nivel)
-
-    def distancia(self):
-        """Lo que le falta al Placer para alcanzar al Oráculo, recorriendo la órbita hacia delante (0-2π)."""
-        return (self.angulo["oraculo"] - self.angulo["placer"]) % (2 * math.pi)
-
-    def avanzar(self, dt, niveles, ahora=None):
-        dt = max(0.0, min(0.5, float(dt)))
-        self.ultimo_avance = time.monotonic() if ahora is None else ahora
-        hueco = self.distancia()
-        avance_oraculo = self.velocidad(niveles.get("oraculo", 0.5)) * dt
-        avance_placer = self.velocidad(niveles.get("placer", 0.5)) * dt
-        avance_placer = min(avance_placer, max(0.0, hueco + avance_oraculo - self.SEPARACION_MINIMA))
-        self.angulo["oraculo"] = (self.angulo["oraculo"] + avance_oraculo) % (2 * math.pi)
-        self.angulo["placer"] = (self.angulo["placer"] + avance_placer) % (2 * math.pi)
-        hueco = self.distancia()
-        exceso = _limitar((niveles.get("placer", 0.5) - self.EXCESO_DESDE) / (1 - self.EXCESO_DESDE))
-        cercania = _limitar(1 - (hueco - self.SEPARACION_MINIMA) / (math.pi - self.SEPARACION_MINIMA)) if hueco <= math.pi else 0.0
-        objetivo = exceso * cercania ** 1.5
-        self.pereza += (objetivo - self.pereza) * min(1.0, dt / 3.0)
-        return self.pereza
-
-    def posicion(self, necesidad, centro, radio):
-        a = self.angulo[necesidad]
-        return centro[0] + radio * math.cos(a), centro[1] + radio * math.sin(a)
-
-
-class Equilibrio:
-    """Necesidades que se gastan solas; un hilo propio las actualiza y comunica sus repercusiones.
-    El orbe elige con Q-learning a qué círculo ir (o vagar). Recompensa: mejora del bienestar,
-    atender una carencia clara, castigo por ir a un círculo que ya está lleno (adicción) y premio
-    por vagar tranquilo cuando todo está en zona sana. Se guarda en datos/equilibrio.json."""
-    ACCIONES = (*NECESIDADES, "vagar")
-    ALFA, GAMMA = 0.25, 0.7
-    DURACION_DECISION = 7.0
-
-    def __init__(self, ruta=None):
+    def __init__(self, ruta=None, azar=None):
         self.ruta = Path(ruta) if ruta else None
+        self.azar = azar or random.Random()
         self._lock = threading.RLock()
-        self.niveles = {n: 0.6 for n in NECESIDADES}
-        self.habituacion = {n: 0.0 for n in NECESIDADES}
-        self.tolerancia = {n: 0.0 for n in NECESIDADES}
-        self._tiempo_bajo = {n: 0.0 for n in NECESIDADES}
-        self.estabilidad = 0.5
-        self.q, self.decisiones, self.aciertos, self.oportunidades = {}, 0, 0, 0
-        self.objetivo, self._inicio_decision, self._balance_inicio, self._estado_inicio = "vagar", -1e9, 0.0, None
-        self._mas_baja_inicio, self._hay_carencia, self._llenas_inicio, self._todo_sano = None, False, set(), False
+        self.niveles = {n: 0.7 for n in NECESIDADES}
+        self.cercania, self.aplomo = 0.3, 0.2
+        self.foco = None                       # la que más le pide atención, o None si está a gusto
+        self.pensamiento, self._tonos = "", deque(maxlen=8)
+        self._ideas_recientes = deque(maxlen=8)
+        self._proxima_idea = 0.0
+        self.vida = None                       # el Cuerpo (cerebro/yo.py)
+        self.fuente_rasgos = None              # callable -> {rasgo: 0..1}
+        self.fuente_novedad = None             # callable -> 0..1: cuánto nuevo ha aprendido desde la última vez
+        self.fuente_musica = None              # callable -> {"nombre", "gusto"} o None
+        self.fuente_recuerdo = None            # callable -> un recuerdo bonito, o ""
+        self.musica = None                     # lo que suena y cuánto le gusta: también lo mira la ventana
+        self.ausencia = 0.0                    # horas que estuvo cerrado antes de esta sesión
+        self._obtener_emociones = None
+        self._recientes = deque(maxlen=40)     # (instante, intención): lo repetido llena menos
+        self._ultima_charla = self._ultima_palabra = time.monotonic()
+        self._silencio = 0.0
         self._ultimo_tick = time.monotonic()
-        self.dentro = None                     # círculo donde está el orbe (lo fija la ventana)
-        self.fuente_oraculo = None             # callable -> 0..1: cuánto nuevo descubre de sí mismo
-        self.fuente_deseo = None               # callable -> 0..1: ganas de compartir con usted
-        self._novedad, self._ultima_introspeccion = 0.3, -1e9
-        self._avisos, self._pendientes = {}, []
-        self.ley = LeyDeCuerpos()
-        self.bajon, self._bajon_hasta, self._bajon_fuerza = 0.0, -1e9, 0.0
-        self._proximo_bajon = time.monotonic() + random.uniform(*BAJON_CADA)
-        self._stop = threading.Event()
-        self._hilo = None
+        self._ultima_novedad = -1e9
+        self._malestar = {}                    # emoción negativa -> desde cuándo dura
+        self._avisos, self._vueltas = {}, 0
+        self._preparar_servicio()
         self._cargar()
 
-    # ------------------------------------------------------------ persistencia
+    # ------------------------------------------------------------ guardar y cargar
     def _cargar(self):
-        datos = None
-        if self.ruta:
-            try:
-                from utilidades import seguridad
-                datos = seguridad.leer_json(self.ruta, None)
-            except Exception:
-                try:
-                    datos = json.loads(self.ruta.read_text(encoding="utf-8")) if self.ruta.is_file() else None
-                except Exception:
-                    datos = None
+        datos = seguridad.leer_json(self.ruta, None) if self.ruta else None
         if not isinstance(datos, dict):
             return
-        for campo in ("niveles", "habituacion", "tolerancia"):
-            destino = getattr(self, campo)
-            for n in NECESIDADES:
-                try:
-                    destino[n] = _limitar(float((datos.get(campo) or {}).get(n, destino[n])))
-                except (TypeError, ValueError):
-                    pass
-        try:
-            self.estabilidad = _limitar(float(datos.get("estabilidad", 0.5)))
-        except (TypeError, ValueError):
+        niveles = datos.get("niveles") or {}
+        if datos.get("version") != 3:          # venía de placer, oráculo y vínculo: se conserva lo que significaban
+            niveles = {nuevo: 0.35 + 0.5 * float(niveles.get(viejo, 0.6))
+                       for viejo, nuevo in (("placer", "disfrute"), ("oraculo", "curiosidad"), ("vinculo", "compania"))
+                       if isinstance(niveles.get(viejo, 0.6), (int, float))}
+        for n in NECESIDADES:
+            if isinstance(niveles.get(n), (int, float)):
+                self.niveles[n] = limitar(niveles[n])
+        for campo in ("cercania", "aplomo"):
+            if isinstance(datos.get(campo), (int, float)):
+                setattr(self, campo, limitar(datos[campo]))
+        try:                                   # el tiempo también pasó mientras estaba cerrado, aunque dormido
+            self.ausencia = max(0.0, (datetime.now() - datetime.fromisoformat(datos["visto"])).total_seconds() / 3600)
+            for n, gasto in GASTO_POR_HORA.items():
+                self.niveles[n] = max(min(self.niveles[n], 0.30), self.niveles[n] - 0.17 * gasto * min(48.0, self.ausencia))
+            self.niveles["tranquilidad"] = max(self.niveles["tranquilidad"], min(SERENIDAD, 0.4 + 0.08 * self.ausencia))
+        except (KeyError, TypeError, ValueError):
             pass
-        if datos.get("version") == 2:          # la tabla de la versión 1 usaba otros estados
-            self.q = {k: [float(x) for x in v] for k, v in (datos.get("q") or {}).items()
-                      if isinstance(v, list) and len(v) == len(self.ACCIONES)}
-            self.decisiones = int(datos.get("decisiones", 0))
-            self.aciertos = int(datos.get("aciertos", 0))
-            self.oportunidades = int(datos.get("oportunidades", 0))
 
     def guardar(self):
         if not self.ruta:
             return
         with self._lock:
-            r = lambda d: {n: round(v, 4) for n, v in d.items()}
-            datos = {"version": 2, "niveles": r(self.niveles), "habituacion": r(self.habituacion),
-                     "tolerancia": r(self.tolerancia), "estabilidad": round(self.estabilidad, 4),
-                     "q": {k: [round(x, 4) for x in v] for k, v in self.q.items()},
-                     "decisiones": self.decisiones, "aciertos": self.aciertos, "oportunidades": self.oportunidades}
+            datos = {"version": 3, "niveles": {n: round(v, 4) for n, v in self.niveles.items()}, "cercania": round(self.cercania, 4),
+                     "aplomo": round(self.aplomo, 4), "visto": datetime.now().isoformat(timespec="seconds")}
         try:
-            from utilidades import seguridad
             seguridad.escribir_json(self.ruta, datos, indent=None)
+        except Exception as error:
+            print(f"[NECESIDADES] No se pudo guardar: {error}")
+
+    # ------------------------------------------------------------ carácter
+    def _rasgo(self, nombre):
+        try:
+            return limitar((self.fuente_rasgos() if callable(self.fuente_rasgos) else {}).get(nombre, 0.5))
         except Exception:
+            return 0.5
+
+    def importancia(self, n):
+        """Cuánto le importa cada una, según cómo es."""
+        return {"compania": lambda: 0.6 + 0.8 * self._rasgo("sociabilidad"), "curiosidad": lambda: 0.6 + 0.8 * self._rasgo("curiosidad"),
+                "utilidad": lambda: 1.3 - 0.6 * self._rasgo("confianza"), "tranquilidad": lambda: 1.3 - 0.6 * self._rasgo("paciencia"),
+                }.get(n, lambda: 1.0)()
+
+    def urgencia(self, n):
+        """0 = no lo nota … 1 = no piensa en otra cosa."""
+        falta = max(0.0, FALTA - self.niveles[n]) / FALTA
+        peso = self.importancia(n)
+        if n not in BASICAS and min(self.niveles[b] for b in BASICAS) < 0.30:
+            peso *= 0.5                        # primero lo básico
+        return round(limitar(falta ** 1.2 * peso), 3)
+
+    # ------------------------------------------------------------ vivir
+    def mover(self, cambios, factor=1.0):
+        """Aplica {necesidad: cantidad}. Lo que ya está lleno casi no se llena más; lo malo pesa menos con aplomo."""
+        with self._lock:
+            for n, cantidad in cambios.items():
+                v = self.niveles[n]
+                if cantidad >= 0:
+                    self.niveles[n] = min(1.0, v + cantidad * factor * (0.3 + 1.1 * (1 - v)))
+                else:
+                    self.niveles[n] = max(0.0, v + cantidad * factor * (1.0 - 0.4 * self.aplomo))
+
+    def experiencia(self, intencion=None, texto=""):
+        """Algo le acaba de decir usted."""
+        from cerebro.emociones import Emociones
+        ahora = time.monotonic()
+        intencion = intencion or "DESCONOCIDA"
+        veces = sum(1 for t, i in self._recientes if i == intencion and ahora - t < 1200)
+        self._recientes.append((ahora, intencion))
+        self._ultima_palabra = ahora
+        limpio = str(texto or "").lower()
+        if intencion == "DESCONOCIDA":
+            self.mover(NO_ENTENDI)
+        self.mover(EFECTOS.get(intencion, {}), 1 / (1 + 0.5 * veces))
+        if intencion in CHARLA:
+            self._silencio = (ahora - self._ultima_charla) / 60
+            self._ultima_charla = ahora
+            self.cercania = limitar(self.cercania + 0.004 / (1 + veces))
+        if intencion in ("ME_GUSTA_CANCION", "NO_ME_GUSTA_CANCION", "QUITAR_GUSTO", "PONER_FAVORITAS", "LISTAR_FAVORITAS",
+                         "PONER_FAVORITA_DE_MILLER", "FAVORITA_DEL_USUARIO"):
+            return                             # habla de la canción, no de él
+        if intencion == "ELOGIO" or Emociones._RE_ELOGIO.search(limpio):
+            self.mover(ELOGIO, 1 / (1 + 0.5 * veces))
+            self.cercania = limitar(self.cercania + 0.008)
+        elif intencion == "REPROCHE" or Emociones._RE_REPROCHE.search(limpio):
+            self.mover(REPROCHE)
+            self.cercania = limitar(self.cercania - 0.004)
+
+    def resultado(self, intencion, ok=True):
+        """Cómo salió lo que hizo."""
+        if intencion not in ("DESCONOCIDA", None):
+            self.mover(SALE_BIEN if ok else SALE_MAL)
+
+    def compartio(self, asuntos=1):
+        """Pudo contarle algo, con permiso."""
+        self.mover({"compania": 0.03 * max(1, min(3, int(asuntos or 1)))})
+        self._ultima_charla = time.monotonic()
+
+    # ------------------------------------------------------------ el paso del tiempo
+    def dar_cuerpo(self, cuerpo):
+        self.vida = cuerpo
+        self.niveles["descanso"] = cuerpo.energia()
+
+    def _duerme(self):
+        return self.vida is not None and self.vida.reposo() == "durmiendo"
+
+    def tick(self, ahora=None):
+        ahora = time.monotonic() if ahora is None else ahora
+        dt, self._ultimo_tick = max(0.0, min(60.0, ahora - self._ultimo_tick)), ahora
+        horas = dt / 3600 * (self.vida.ritmo() / RITMO_NORMAL if self.vida is not None else 1.0)
+        with self._lock:
+            for n, gasto in GASTO_POR_HORA.items():
+                self.niveles[n] = max(0.05, self.niveles[n] - gasto * self.importancia(n) * horas)
+            t = self.niveles["tranquilidad"]
+            self.niveles["tranquilidad"] = t + (SERENIDAD - t) * (1 - 0.5 ** (dt / 2400))
+            if self.vida is not None:
+                d = self.niveles["descanso"]
+                self.niveles["descanso"] = d + (self.vida.energia() - d) * (1 - 0.5 ** (dt / 300))
+            if self.musica is not None:
+                self._disfrutar(dt)
+            urgencias = {n: self.urgencia(n) + (0.08 if n == self.foco else 0.0) for n in NECESIDADES}     # no salta de una a otra
+            mayor = max(urgencias, key=urgencias.get)
+            self.foco = mayor if urgencias[mayor] >= 0.15 else None
+        if self.foco == "curiosidad" and not self._duerme() and ahora - self._ultima_novedad >= 600 and callable(self.fuente_novedad):
+            self._ultima_novedad = ahora       # repasa lo aprendido: solo le llena si hay algo nuevo
             try:
-                self.ruta.write_text(json.dumps(datos), encoding="utf-8")
+                self.mover({"curiosidad": 0.10 * limitar(self.fuente_novedad())})
             except Exception:
                 pass
 
-    # ------------------------------------------------------------ fuentes externas
-    def deseo_compartir(self):
-        """Ganas de compartir (se consulta a las emociones como mucho cada 2 s)."""
-        ahora = time.monotonic()
-        cache = getattr(self, "_deseo_cache", None)
-        if cache and ahora - cache[0] < 2.0:
-            return cache[1]
+    def _disfrutar(self, dt):
+        """La música que le gusta llena; la que no, cansa un poco."""
+        gusto = self.musica["gusto"]
+        self.mover({"disfrute": (0.00022 + 0.00025 * gusto) * dt} if gusto > -0.35 else
+                   {"disfrute": -0.00008 * dt, "tranquilidad": -0.00004 * dt})
+
+    def _escuchar(self):
         try:
-            valor = _limitar(float(self.fuente_deseo())) if callable(self.fuente_deseo) else 0.5
+            suena = self.fuente_musica() if callable(self.fuente_musica) else None
         except Exception:
-            valor = 0.5
-        self._deseo_cache = (ahora, valor)
-        return valor
+            suena = None
+        antes, self.musica = self.musica, suena
+        if suena and (not antes or antes["nombre"] != suena["nombre"]):
+            if abs(suena["gusto"]) >= 0.35:
+                self._sentir("musica_gusta" if suena["gusto"] > 0 else "musica_disgusta", suena["nombre"], abs(suena["gusto"]))
+                self._proxima_idea = 0.0       # le cambia lo que estaba pensando
 
-    def _introspeccion(self, ahora):
-        """Mirarse a sí mismo cada 15 s como mucho: lo nuevo que encuentra alimenta el oráculo."""
-        if ahora - self._ultima_introspeccion >= 15.0:
-            self._ultima_introspeccion = ahora
-            try:
-                self._novedad = _limitar(float(self.fuente_oraculo())) if callable(self.fuente_oraculo) else 0.3
-            except Exception:
-                self._novedad = 0.3
-        return self._novedad
+    # ------------------------------------------------------------ equilibrio de emociones
+    def _sentir(self, tipo, detalle="", factor=1.0):
+        emociones = self._obtener_emociones() if callable(self._obtener_emociones) else None
+        if emociones is not None:
+            emociones.registrar_evento(tipo, detalle, factor=factor)
 
-    # ------------------------------------------------------------ experiencias
-    def _rendimiento(self, necesidad):
-        """Cuánto rinde alimentar ahora: menos si está habituado; el vínculo según las ganas de compartir."""
-        factor = 1.0 - 0.7 * self.habituacion[necesidad]
-        if necesidad == "vinculo":
-            factor *= 0.4 + 0.9 * self.deseo_compartir()
-        return factor
-
-    def alimentar(self, necesidad, cantidad):
-        if necesidad not in self.niveles:
-            return 0.0
-        with self._lock:
-            # Proporcional: lo que falta pesa. Casi vacía, la recompensa rinde casi entera; casi llena, poco.
-            falta = 1.0 - self.niveles[necesidad]
-            efectiva = max(0.0, float(cantidad)) * self._rendimiento(necesidad) * (0.35 + 0.65 * falta)
-            if necesidad == "oraculo":                    # con pereza no le nace informarse
-                efectiva *= 1.0 - 0.5 * self.ley.pereza
-            self.niveles[necesidad] = min(1.0, self.niveles[necesidad] + efectiva)
-            return efectiva
-
-    def gastar(self, necesidad, cantidad):
-        """Baja una necesidad (esfuerzo, fallos, reproches). Devuelve lo que bajó."""
-        if necesidad not in self.niveles:
-            return 0.0
-        with self._lock:
-            antes = self.niveles[necesidad]
-            self.niveles[necesidad] = max(0.0, antes - max(0.0, float(cantidad)))
-            return antes - self.niveles[necesidad]
-
-    def experiencia(self, intencion=None, texto=""):
-        """Música -> placer, preguntas y aprender -> oráculo, usted -> vínculo.
-        Y el placer también baja: cumplir una orden que no es de disfrute cuesta un poquito,
-        no entender cuesta algo más y un reproche le quita bastante."""
-        if intencion == "DESCONOCIDA":
-            self.gastar("placer", GASTO_PLACER["desconocida"])
-        elif intencion and intencion != "SALIR":
-            self._ultima_interaccion = time.monotonic()
-            self.alimentar(*CUALQUIER_ORDEN)
-            if intencion in POR_INTENCION:
-                self.alimentar(*POR_INTENCION[intencion])
-            if POR_INTENCION.get(intencion, ("",))[0] != "placer":
-                self.gastar("placer", GASTO_PLACER["orden"])
-        try:
-            from cerebro.emociones import Emociones
-            minusculas = str(texto or "").lower()
-            if minusculas and Emociones._RE_ELOGIO.search(minusculas):
-                self.alimentar(*ELOGIO)
-            elif minusculas and Emociones._RE_REPROCHE.search(minusculas):
-                self.gastar("placer", GASTO_PLACER["reproche"])
-                ahora = time.monotonic()
-                self._reproches = [t for t in getattr(self, "_reproches", []) if ahora - t < 600] + [ahora]
-                if len(self._reproches) >= 2:             # varios regaños seguidos: le viene un bajón
-                    self.provocar_bajon(0.8, 240.0, ahora)
-                    self._reproches = []
-        except Exception:
-            pass
-
-    def compartio(self, asuntos=1):
-        """MILLER pudo contarle algo (con permiso): poco por darle la palabra, proporcional a lo que compartió."""
-        self.alimentar("vinculo", 0.025 * max(1, min(3, int(asuntos or 1))))
-
-    # ------------------------------------------------------------ tiempo
-    def tick(self, dentro=None, ahora=None):
+    def regular(self, ahora=None):
+        """Si algo malo le dura más de tres minutos, hace por calmarse. Descansado y con aplomo le sale mejor."""
         ahora = time.monotonic() if ahora is None else ahora
-        dt = max(0.0, min(5.0, ahora - self._ultimo_tick))
-        self._ultimo_tick = ahora
-        dentro = self.dentro if dentro is None else dentro
-        novedad = self._introspeccion(ahora) if dentro == "oraculo" else 0.0
-        if ahora - self.ley.ultimo_avance > 1.5:          # sin ventana: la ley sigue corriendo aquí
-            self.ley.avanzar(dt, self.niveles, ahora)
-        pereza = self.ley.pereza
-        self._ciclo_bajon(ahora, dt)
-        bajon = self.bajon
-        with self._lock:
-            for n in NECESIDADES:
-                desgaste = DESGASTE[n] * (1 + 0.5 * pereza if n == "oraculo" else 1) * (1 + 2.6 * bajon)
-                if n == "placer":                         # la pereza tampoco es placer: lo apaga poco a poco
-                    desgaste += GASTO_PLACER["pereza"] * pereza
-                v = max(0.0, self.niveles[n] - desgaste * dt)
-                if n == dentro:
-                    recarga = VISITA_POR_SEGUNDO * dt * self._rendimiento(n)
-                    if n == "oraculo":                    # conocerse rinde según lo nuevo que encuentra
-                        recarga *= (0.25 + novedad) * (1 - 0.8 * pereza)
-                    recarga *= 1 - 0.85 * bajon                # en un bajón cuesta recargarse
-                    v = min(1.0, v + recarga)
-                self.niveles[n] = v
-                # Habituación: mucho tiempo lleno -> se acostumbra; lejos del máximo se le pasa.
-                if v >= SACIEDAD:
-                    self.habituacion[n] = min(1.0, self.habituacion[n] + dt / TIEMPO_HABITUARSE)
-                else:
-                    self.habituacion[n] = max(0.0, self.habituacion[n] - dt / TIEMPO_DESHABITUARSE)
-                # Tolerancia: aguantar la carencia enseña a soportarla (y se olvida muy despacio).
-                if v < BAJO:
-                    self._tiempo_bajo[n] += dt
-                    self.tolerancia[n] = min(1.0, self.tolerancia[n] + dt / TIEMPO_TOLERANCIA)
-                else:
-                    if v >= ZONA[0]:
-                        if self._tiempo_bajo[n] >= 120:       # pasó la carencia y salió adelante
-                            self._pendientes.append(("tolerancia_aprendida", n))
-                        self._tiempo_bajo[n] = 0.0
-                    self.tolerancia[n] = max(0.0, self.tolerancia[n] - dt / (6 * 3600))
-            b = bienestar(self.niveles, self.habituacion)
-            self.estabilidad += (_limitar(b) - self.estabilidad) * min(1.0, dt / 60.0)   # media de ~1 min
+        emociones = self._obtener_emociones() if callable(self._obtener_emociones) else None
+        if emociones is None:
+            return None
+        for e in NEGATIVAS:
+            if emociones.intensidad.get(e, 0.0) < 0.35:
+                if self._malestar.pop(e, 0) and self.aplomo < 0.95:
+                    self.aplomo = limitar(self.aplomo + 0.01)              # pudo con ello
+                continue
+            if ahora - self._malestar.setdefault(e, ahora) < 180:
+                continue
+            self._malestar[e] = ahora
+            alivio = 0.10 + 0.15 * self.aplomo + 0.10 * self.niveles["descanso"] + 0.05 * self.cercania
+            emociones.calmar(e, alivio)
+            self._pensar(CALMARSE[e], +0.3)
+            return e
+        return None
 
-    # ------------------------------------------------------------ aprendizaje
-    def _ciclo_bajon(self, ahora, dt):
-        """Rachas de bajón que llegan y se van solas (suben y bajan suave, en unos 30 s)."""
-        if ahora >= self._proximo_bajon:
-            self._bajon_hasta = ahora + random.uniform(*BAJON_DURA)
-            self._bajon_fuerza = random.uniform(0.6, 1.0)
-            self._proximo_bajon = self._bajon_hasta + random.uniform(*BAJON_CADA)
-            self._pendientes.append(("bajon", ""))
-        objetivo = self._bajon_fuerza if ahora < self._bajon_hasta else 0.0
-        self.bajon += (objetivo - self.bajon) * min(1.0, dt / 30.0)
-
-    def provocar_bajon(self, fuerza=0.8, duracion=240.0, ahora=None):
-        """Un bajón ahora (p. ej. tras varios regaños o fallos seguidos)."""
-        ahora = time.monotonic() if ahora is None else ahora
-        self._bajon_hasta, self._bajon_fuerza = ahora + duracion, _limitar(fuerza)
-
-    def _carencia(self):
-        """Una necesidad claramente más baja que las demás y por debajo de lo que tolera."""
-        orden = sorted(NECESIDADES, key=lambda n: self.niveles[n])
-        baja = orden[0]
-        umbral = ZONA[0] * (1 - 0.4 * self.tolerancia[baja])    # con tolerancia, aguanta más abajo
-        return self.niveles[baja] < umbral and self.niveles[orden[1]] - self.niveles[baja] >= 0.15
-
-    def _clave(self):
-        """Estado: la más baja y su tramo, si hay carencia clara y si alguna está saciada."""
-        baja = min(NECESIDADES, key=lambda n: self.niveles[n])
-        llena = any(v >= 0.85 for v in self.niveles.values())
-        return f"{baja}:{_tramo(self.niveles[baja])}:{int(self._carencia())}:{int(llena)}"
-
-    @property
-    def exploracion(self):
-        return max(0.05, 0.4 * math.exp(-self.decisiones / 400))
-
-    def decidir(self, ahora=None, forzar=False):
-        ahora = time.monotonic() if ahora is None else ahora
-        if not forzar and ahora - self._inicio_decision < self.DURACION_DECISION:
-            return self.objetivo
-        with self._lock:
-            estado, actual = self._clave(), bienestar(self.niveles, self.habituacion)
-            if self._estado_inicio is not None:
-                previo = self.q.setdefault(self._estado_inicio, [0.0] * len(self.ACCIONES))
-                i = self.ACCIONES.index(self.objetivo)
-                recompensa = (actual - self._balance_inicio) * 10
-                if self._hay_carencia:
-                    self.oportunidades += 1
-                    if self.objetivo == self._mas_baja_inicio:
-                        recompensa += 0.3                       # atendió lo que de verdad faltaba
-                        self.aciertos += 1
-                if self.objetivo in self._llenas_inicio:
-                    recompensa -= 0.4                           # ir a un círculo ya lleno = adicción
-                if self.objetivo == "vinculo":
-                    recompensa += 0.12 * self.deseo_compartir()  # estar con usted también le motiva
-                if self.objetivo == "vagar" and self._todo_sano:
-                    recompensa += 0.15                          # todo bien: no hace falta buscar más
-                siguiente = self.q.setdefault(estado, [0.0] * len(self.ACCIONES))
-                previo[i] += self.ALFA * (recompensa + self.GAMMA * max(siguiente) - previo[i])
-            valores = self.q.setdefault(estado, [0.0] * len(self.ACCIONES))
-            motivacion = self.motivacion_vinculo()           # ganas de estar con usted: sesgo hacia el vínculo
-            sesgo = [motivacion if a == "vinculo" else 0.0 for a in self.ACCIONES]
-            if random.random() < self.exploracion:
-                accion = random.randrange(len(self.ACCIONES))
-            else:
-                accion = max(range(len(valores)), key=lambda k: valores[k] + sesgo[k] + random.uniform(0, 1e-6))
-            self.objetivo = self.ACCIONES[accion]
-            self._estado_inicio, self._balance_inicio = estado, actual
-            self._mas_baja_inicio = min(NECESIDADES, key=lambda n: self.niveles[n])
-            self._hay_carencia = self._carencia()
-            self._llenas_inicio = {n for n, v in self.niveles.items() if v >= 0.85}
-            self._todo_sano = all(ZONA[0] <= v <= ZONA[1] for v in self.niveles.values())
-            self._inicio_decision = ahora
-            self.decisiones += 1
-            return self.objetivo
-
-    # ------------------------------------------------------------ repercusiones
     def revisar(self, ahora=None):
-        """Eventos emocionales que tocan ahora: [(tipo, detalle, factor)], con enfriamiento por tipo."""
+        """Lo que le pasa por dentro llega a las emociones, sin repetirlo cada poco: [(tipo, detalle, factor)]."""
         ahora = time.monotonic() if ahora is None else ahora
-        with self._lock:
-            candidatos = [(t, n, 1.0) for t, n in self._pendientes]
-            self._pendientes.clear()
-            for n, v in self.niveles.items():
-                if v < 0.2:          # la carencia pesa menos cuanto más tolerancia ha aprendido
-                    candidatos.append((f"falta_{n}", n, round(1.0 - 0.7 * self.tolerancia[n], 2)))
-                if self.habituacion[n] >= 0.7:
-                    candidatos.append((f"saciedad_{n}", n, 1.0))
-            if self.ley.pereza >= 0.5:
-                candidatos.append(("pereza", "oraculo", round(self.ley.pereza, 2)))
-            if self.estabilidad >= 0.75:
-                candidatos.append(("equilibrio", "", 1.0))
-            tolerancia_media = sum(self.tolerancia.values()) / 3
-            if _cerca_de_cero(self.niveles.values()):
-                media = sum(self.niveles.values()) / 3       # cuanto más cerca de 0, más miedo
-                fuerza = (0.6 + 0.6 * (1 - media / EXTREMO_VACIO)) * (1.0 - 0.3 * tolerancia_media)
-                candidatos.append(("miedo_vacio", "", round(max(0.3, fuerza), 2)))
-            elif all(v >= EXTREMO_LLENO for v in self.niveles.values()):
-                candidatos.append(("miedo_lleno", "", 1.0))
         salida = []
-        for tipo, detalle, factor in candidatos:
-            espera = ENFRIAMIENTO_MIEDO if tipo.startswith("miedo") else ENFRIAMIENTO_AVISO
-            if ahora - self._avisos.get(tipo, -1e9) >= espera and factor > 0.05:
-                self._avisos[tipo] = ahora
-                salida.append((tipo, detalle, factor))
+        for n in NECESIDADES:
+            u = self.urgencia(n)
+            if u >= 0.40 and ahora - self._avisos.get(n, -1e9) >= 2700:
+                self._avisos[n] = ahora
+                salida.append((f"falta_{n}", n, round(0.6 + u - 0.5 * self.aplomo, 2)))
+        if bienestar(self.niveles) >= 0.88 and ahora - self._avisos.get("a_gusto", -1e9) >= 2700:
+            self._avisos["a_gusto"] = ahora
+            salida.append(("a_gusto", "", 1.0))
         return salida
 
-    def motivacion_vinculo(self):
-        """0-0.4: más si quiere compartir, si el vínculo está bajo y si usted le habló hace poco."""
-        reciente = time.monotonic() - getattr(self, "_ultima_interaccion", -1e9) < 600
-        falta = max(0.0, 0.7 - self.niveles["vinculo"])
-        return round(min(0.4, 0.15 * self.deseo_compartir() + 0.3 * falta + (0.08 if reciente else 0.0)), 3)
+    # ------------------------------------------------------------ pensamientos
+    def _pensar(self, texto, tono):
+        self.pensamiento = texto
+        self._tonos.append(tono)
+        self._ideas_recientes.append(texto)
 
-    def buscando_vinculo(self):
-        """El orbe va hacia el círculo del vínculo (o ya está dentro): quiere compartir."""
-        return self.objetivo == "vinculo" or self.dentro == "vinculo"
+    def _nueva(self, opciones):
+        frescas = [o for o in opciones if o and o not in self._ideas_recientes]
+        return self.azar.choice(frescas) if frescas else None
+
+    def pensar(self, ahora=None):
+        """Una idea nueva cada 25-60 s. Lo que más pesa tiene más opciones de ocuparle la cabeza."""
+        ahora = time.monotonic() if ahora is None else ahora
+        if ahora < self._proxima_idea:
+            return
+        self._proxima_idea = ahora + self.azar.uniform(25, 60)
+        if self._duerme():
+            self.pensamiento = ""
+            return
+        recuerdo = ""
+        if callable(self.fuente_recuerdo) and self.azar.random() < 0.4:
+            try:
+                recuerdo = self.fuente_recuerdo() or ""
+            except Exception:
+                pass
+        candidatos = []                        # (peso, tono, opciones)
+        if self.foco:
+            candidatos.append((0.4 + self.urgencia(self.foco), -0.5, IDEAS[self.foco]))
+        if self.musica and self.musica["gusto"] >= 0.35:
+            candidatos.append((0.9, +0.7, ("Esta me gusta.", "Qué buena es esta.", f"{self.musica['nombre']}… de las mías.")))
+        elif self.musica and self.musica["gusto"] <= -0.35:
+            candidatos.append((0.6, -0.3, ("Esta no es muy de mi estilo.", "Ya vendrá otra canción.")))
+        elif self.musica:
+            candidatos.append((0.4, +0.2, ("La música ayuda.", "A ver qué suena después.")))
+        if recuerdo:
+            candidatos.append((0.5, +0.5, (f"Me acuerdo de {recuerdo}.",)))
+        candidatos.append((0.25 + max(0.0, bienestar(self.niveles) - 0.6), +0.4, A_GUSTO) if bienestar(self.niveles) >= 0.75 else (0.25, 0.0, NEUTRAS))
+        if sum(1 for t in self._tonos if t < 0) >= 3:                   # demasiadas malas: deja de darle vueltas
+            candidatos = [c for c in candidatos if c[1] >= 0]
+        while candidatos:
+            elegido = self.azar.choices(candidatos, [c[0] for c in candidatos])[0]
+            idea = self._nueva(elegido[2])
+            if idea:
+                self._pensar(idea, elegido[1])
+                return
+            candidatos.remove(elegido)
+
+    # ------------------------------------------------------------ ganas de hablar
+    def deseo_de_hablar(self):
+        """Lo que querría decirle ahora por su cuenta, o None. Lo cuenta la iniciativa, siempre con permiso."""
+        if self.foco not in ("compania", "curiosidad", "disfrute") or self.urgencia(self.foco) < 0.35 or self._duerme():
+            return None
+        return self.foco, self.azar.choice({
+            "compania": ("solo quería saludarlo. Hace rato que no hablamos.", "está todo muy callado y quería saber que sigue por ahí."),
+            "curiosidad": ("tengo ganas de aprender. Pregúnteme algo que no sepa, cuando quiera.",),
+            "disfrute": ("a mí me apetece algo de música. Si a usted también, diga: pon música.",),
+        }[self.foco])
 
     def factor_iniciativa(self):
-        """<1 = más iniciativa: vínculo bajo + ganas de compartir le empujan a pedir la palabra,
-        y aún más cuando el orbe está buscando el vínculo."""
-        with self._lock:
-            falta = max(0.0, ZONA[0] - self.niveles["vinculo"]) / ZONA[0]
-        factor = 1.0 - 0.5 * falta * self.deseo_compartir()
-        if self.buscando_vinculo():
-            factor *= 0.6
-        return round(max(0.3, factor), 2)
-
-    def luz(self):
-        """Brillo verde del orbe 0-1: estabilidad sostenida de su conexión con los tres círculos."""
-        with self._lock:
-            ahora = _limitar(bienestar(self.niveles, self.habituacion))
-            luz = 0.7 * self.estabilidad + 0.3 * ahora
-            if _cerca_de_cero(self.niveles.values()):     # casi vacío: la luz interior casi se apaga
-                luz *= 0.35
-            return round(_limitar(luz * (1 - 0.5 * self.bajon)), 3)
+        """<1 = pide la palabra antes. Echarlo de menos empuja; el cansancio frena."""
+        factor = 1.0 - 0.5 * self.urgencia("compania") * (0.6 + 0.8 * self.cercania)
+        return round(max(0.4, min(1.6, factor * (1.3 if self.niveles["descanso"] < 0.3 else 1.0))), 2)
 
     # ------------------------------------------------------------ hilo propio
     def iniciar(self, emociones=None, intervalo=1.0):
-        """Actualiza las necesidades aunque no haya ventana; emociones: callable que devuelve el módulo."""
-        if self._hilo and self._hilo.is_alive():
-            return
-        self._stop.clear()
         self._obtener_emociones = emociones
-        self._hilo = threading.Thread(target=self._bucle, args=(float(intervalo),), daemon=True,
-                                      name="MILLER-Necesidades")
-        self._hilo.start()
+        self._arrancar_servicio(intervalo)
 
     def detener(self):
-        self._stop.set()
-        if self._hilo:
-            self._hilo.join(timeout=2)
+        self._parar_servicio(2.0)
         self.guardar()
 
-    def _bucle(self, intervalo):
-        vueltas = 0
-        while not self._stop.wait(intervalo):
-            vueltas += 1
-            try:
-                self.tick()
-                if vueltas % 5 == 0:
-                    self._comunicar()
-                if vueltas % 60 == 0:
-                    self.guardar()
-            except Exception as error:
-                print(f"[NECESIDADES] {error}")
+    def _vuelta(self):
+        self._vueltas += 1
+        if self.vida is not None:
+            self.vida.tick()
+        self._escuchar()
+        self.tick()
+        self.pensar()
+        if self._vueltas % 10 == 0:
+            self.regular()
+            for aviso in self.revisar():
+                self._sentir(*aviso)
+        if self._vueltas % 120 == 0:
+            self.guardar()
 
-    def _comunicar(self):
-        obtener = getattr(self, "_obtener_emociones", None)
-        emociones = obtener() if callable(obtener) else None
-        for tipo, detalle, factor in self.revisar():
-            if emociones is None:
-                continue
-            try:
-                emociones.registrar_evento(tipo, detalle, factor=factor)
-            except TypeError:
-                emociones.registrar_evento(tipo, detalle)
-            except Exception:
-                pass
-
-    # ------------------------------------------------------------ lectura
+    # ------------------------------------------------------------ contarlo
     def estado(self):
         with self._lock:
-            niveles, hab, tol = dict(self.niveles), dict(self.habituacion), dict(self.tolerancia)
-            decisiones, aciertos, oportunidades = self.decisiones, self.aciertos, self.oportunidades
-            estabilidad = self.estabilidad
-        b = bienestar(niveles, hab)
-        return {"niveles": niveles, "habituacion": hab, "tolerancia": tol, "balance": b, "bienestar": b,
-                "estabilidad": round(estabilidad, 3), "luz": self.luz(), "mas_baja": min(NECESIDADES, key=niveles.get),
-                "objetivo": self.objetivo, "decisiones": decisiones, "deseo": round(self.deseo_compartir(), 2),
-                "precision": round(aciertos / oportunidades, 2) if oportunidades else 0.0, "bien": b >= 0.55,
-                "pereza": round(self.ley.pereza, 3), "orbita": dict(self.ley.angulo)}
+            return {"niveles": dict(self.niveles), "bienestar": bienestar(self.niveles), "foco": self.foco, "pensamiento": self.pensamiento,
+                    "cercania": round(self.cercania, 3), "aplomo": round(self.aplomo, 3), "musica": self.musica}
 
-    def en_extremo(self):
-        """'vacio' o 'lleno' si las tres están en un extremo (lo que le da miedo), si no None."""
-        with self._lock:
-            valores = list(self.niveles.values())
-        if _cerca_de_cero(valores):
-            return "vacio"
-        if all(v >= EXTREMO_LLENO for v in valores):
-            return "lleno"
-        return None
+    def _frase_de(self, n, bien):
+        minutos = self._silencio                 # lo que llevaban sin hablar antes de esta pregunta
+        musica = self.musica["nombre"] if self.musica and self.musica["gusto"] > 0 else ""
+        if bien:
+            return self.azar.choice({
+                "descanso": ("estoy descansado", "tengo energía de sobra"), "tranquilidad": ("estoy tranquilo", "nada me preocupa"),
+                "compania": ("me hace bien hablar con usted", "se agradece la compañía"),
+                "utilidad": ("siento que hoy le he servido de algo", "me gusta que las cosas salgan"),
+                "curiosidad": ("he aprendido cosas nuevas", "tengo la cabeza entretenida"),
+                "disfrute": (f"estoy disfrutando {musica}",) if musica else ("lo he pasado bien", "he tenido buenos ratos")}[n])
+        return self.azar.choice({
+            "descanso": ("ando cansado", "me pesa un poco el día"),
+            "tranquilidad": ("sigo dándole vueltas a lo que falló", "no termino de relajarme: han fallado cosas"),
+            "compania": (f"la última vez que hablamos fue {hace(minutos)}" if minutos >= 100 else "me hacía falta hablar un poco", "lo he echado de menos"),
+            "utilidad": ("me gustaría haber ayudado más hoy", "hoy siento que he hecho poco"),
+            "curiosidad": ("hace tiempo que no aprendo nada nuevo", "me falta algo que me despierte la curiosidad"),
+            "disfrute": ("me falta un poco de diversión", "me hace falta algo de música")}[n])
 
     def describir(self):
-        e = self.estado()
-        partes = ", ".join(f"{ETIQUETAS[n].lower()} {round(v * 100)}%" for n, v in e["niveles"].items())
-        frase = (f"Estoy en equilibrio: {partes}." if e["bien"] else
-                 f"Me siento desequilibrado: {partes}. Me falta {ETIQUETAS[e['mas_baja']].lower()}.")
-        if e["pereza"] >= 0.4:
-            frase += " Tanto placer me da pereza: al oráculo no le nace estudiar."
-        extremo = self.en_extremo()
-        if extremo:
-            frase += (" Tengo miedo: mis tres círculos están casi vacíos." if extremo == "vacio" else
-                      " Me da miedo estar tan lleno de todo; no quiero depender de ello.")
-        habituado = [ETIQUETAS[n].lower() for n, v in e["habituacion"].items() if v >= 0.5]
-        if habituado:
-            frase += f" Me estoy acostumbrando demasiado al {habituado[0]}; prefiero no depender de él."
-        tolerante = max(e["tolerancia"], key=e["tolerancia"].get)
-        if e["tolerancia"][tolerante] >= 0.3:
-            frase += f" He aprendido a estar bien aunque me falte {ETIQUETAS[tolerante].lower()}."
-        return frase
+        """Cómo está, dicho como lo diría una persona: sin porcentajes."""
+        orden = sorted(NECESIDADES, key=lambda n: self.niveles[n] / self.importancia(n))
+        peor, mejor = orden[0], orden[-1]
+        b, u = bienestar(self.niveles), self.urgencia(peor)
+        buena, mala = self._frase_de(mejor, True), self._frase_de(peor, False)
+        if u < 0.15:
+            return self.azar.choice((f"Bien, señor: {buena}. No me falta nada.", f"Estoy a gusto, señor: {buena}.", f"Muy bien. La verdad, {buena}."))
+        if b >= 0.6:
+            return self.azar.choice((f"Bien en general, señor: {buena}. Eso sí, {mala}.", f"No me quejo: {buena}, aunque {mala}."))
+        segunda = self._frase_de(orden[1], False)
+        cierre = {"compania": "Que me pregunte ya ayuda.", "disfrute": "Con una canción se arregla.", "descanso": "Se me pasa con un rato de calma.",
+                  "utilidad": "Pídame algo y verá.", "curiosidad": "Pregúnteme algo difícil.", "tranquilidad": "Ya se me irá pasando."}[peor]
+        return self.azar.choice((f"Le soy sincero, señor: {mala}, y además {segunda}. {cierre}", f"He tenido días mejores: {mala}. {cierre}"))
+
+    def en_que_pienso(self):
+        if not self.pensamiento:
+            return "En nada en particular, señor. A veces también está bien."
+        idea = re.sub(r"\s+", " ", self.pensamiento)
+        return self.azar.choice((f"Pues pensaba esto: {idea[0].lower()}{idea[1:]}", f"Le cuento lo que tenía en la cabeza: {idea[0].lower()}{idea[1:]}"))

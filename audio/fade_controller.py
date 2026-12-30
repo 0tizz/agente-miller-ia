@@ -1,6 +1,5 @@
 """MILLER · Controlador central de fade"""
 import threading
-import time
 
 class FadeController:
     """Controlador centralizado de transiciones de volumen."""
@@ -146,15 +145,6 @@ class FadeController:
         if duracion is None:
             duracion = (self.DURACION_FADE_OUT)
         return self.transicionar(0.0, duracion)
-    def establecer_directo(self, volumen):
-        """Cancela cualquier fade y establece el volumen inmediatamente."""
-        self.cancelar()
-        volumen = (self._limitar_volumen(volumen))
-        try:
-            self._establecer_volumen(volumen)
-            return True
-        except Exception:
-            return False
     def cerrar(self):
         """Cierra el controlador de fades."""
         with self._lock:

@@ -82,18 +82,27 @@ exec(compile(ast.Module([funcion], []), "principal", "exec"), espacio)
 
 
 class CerebroFalso:
+    """Como el de verdad: limpiar_chat vacía el Chat (su aviso) y compacta, o con completo=True olvida todo."""
     def __init__(self):
         self.reiniciado = False
+        self.completo = None
 
-    def olvidar_contexto(self):
-        self.reiniciado = True
+    def limpiar_chat(self, completo=False):
+        self.reiniciado, self.completo = True, completo
+        espacio["interfaz"]("limpiar_terminal")
+        return "Chat limpio, señor."
 
 
-for orden in ("limpiar terminal", "Limpia la terminal.", "miller, borra la pantalla", "vacía la consola de miller"):
+for orden in ("limpiar terminal", "Limpia la terminal.", "miller, borra la pantalla", "vacía la consola de miller",
+              "limpia el chat", "borra la conversación"):
     enviados.clear()
     cerebro = CerebroFalso()
     atendida = espacio["_comando_de_terminal"](cerebro, orden)
-    comprobar(f"'{orden}' se atiende", atendida and cerebro.reiniciado and ("limpiar_terminal",) in enviados)
+    comprobar(f"'{orden}' se atiende (compacta: queda un resumen)", atendida and cerebro.reiniciado and cerebro.completo is False
+              and ("limpiar_terminal",) in enviados and ("registrar", "MILLER", "Chat limpio, señor.") in enviados)
+for orden in ("olvida la conversación", "empecemos de cero"):
+    cerebro = CerebroFalso()
+    comprobar(f"'{orden}' olvida todo", espacio["_comando_de_terminal"](cerebro, orden) and cerebro.completo is True)
 for orden in ("limpiar cola", "quita la cancion alfa", "limpia la terminal de la cola"):
     enviados.clear()
     cerebro = CerebroFalso()
