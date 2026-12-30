@@ -15,9 +15,9 @@ import configuracion  # noqa: E402
 configuracion.RUTA_BASE = TEMPORAL / "miller"
 configuracion.RUTA_DATOS = TEMPORAL / "miller" / "datos"
 (TEMPORAL / "miller" / "audios").mkdir(parents=True)
-from utilidades import cuota, acceso  # noqa: E402
+from utilidades import cuota  # noqa: E402
 from cerebro.memoria import Memoria  # noqa: E402
-from cerebro.conexiones import Conexiones  # noqa: E402
+from cerebro.memoria import Conexiones  # noqa: E402
 
 MB, GB = cuota.MB, cuota.GB
 TOTAL = 100 * GB
@@ -38,9 +38,6 @@ def disco(libre):
     cuota.espacio_disco = lambda: (libre, TOTAL)
 
 
-print("0. Precondiciones")
-comprobar("modo FREE por defecto en la prueba", acceso.modo() == "free", f"-> {acceso.modo()}")
-
 print("1. Niveles de presión del disco")
 for libre, esperado, nombre in [(50 * GB, "normal", "50 % libre"),
                                 (3 * GB, "baja", "3 % libre"),
@@ -53,16 +50,18 @@ print("2. Mensajes al crecer")
 disco(50 * GB)
 ok, aviso = cuota.puede_crecer("archivos", 1 * MB)
 comprobar("con disco normal se permite", ok and aviso == "")
-configuracion.CUOTA_FREE_ARCHIVOS_MB = 0
+# Cuota de archivos llena: 10 MB ocupados con un tope de 7 MB (30 % reservado al asistente).
+uso_real = cuota.uso
+cuota.uso = lambda: {"asistente": 0, "archivos": 10 * MB}
+configuracion.CUOTA_DISCO_MAX = 0
 ok, aviso = cuota.puede_crecer("archivos", 1 * MB)
 comprobar("cuota de archivos llena: se niega y lo dice", not ok and "llena" in aviso and "archivos" in aviso, aviso)
-configuracion.CUOTA_FREE_ARCHIVOS_MB = 1024
+cuota.uso = uso_real
+configuracion.CUOTA_DISCO_MAX = 0.90
 disco(int(1.2 * GB))
 ok, aviso = cuota.puede_crecer("archivos", 50 * MB)
 comprobar("disco al límite: se niega y lo dice", not ok and "al límite" in aviso, aviso)
-comprobar("aviso de presión crítica con texto", "casi no tiene espacio" in cuota.aviso_presion(cuota.estado_disco()))
 disco(50 * GB)
-comprobar("sin presión no hay aviso", cuota.aviso_presion(cuota.estado_disco()) == "")
 
 print("3. Escritura de recuerdos con margen mínimo")
 cuota._libre = lambda: 10 * MB

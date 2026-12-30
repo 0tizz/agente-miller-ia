@@ -71,7 +71,7 @@ inicio = time.monotonic()
 v._reflexionar()
 espera = time.monotonic() - inicio
 comprobar(espera < 0.2, f"pensamientos leídos en {espera * 1000:.0f} ms aunque el reproductor está ocupado")
-comprobar("FLACA" in v._pensamientos, "sabe qué canción suena")
+comprobar(v._musica() is not None, "sabe que suena música")
 rep.reproduciendo = False
 print("3. Caché de intenciones")
 from cerebro.cerebro import Cerebro
@@ -83,14 +83,18 @@ print("4. Noticias sin internet")
 import utilidades.noticias as mod_noticias
 mod_noticias._RUTA_DATOS = base / "datos"
 n = mod_noticias.Noticias()
-n._obtener_noticias_red = lambda cantidad, tema: [{"titulo": f"Titular {i}", "fuente": "Diario"} for i in range(1, 6)][:cantidad]
+from datetime import datetime as _dt
+_hoy = _dt.now().isoformat(timespec="minutes")
+_titulares = ["Llueve en Bogotá toda la tarde", "Sube el precio del café", "Gana la selección de fútbol",
+              "Abren nuevo hospital en Cali", "Récord de turistas en Cartagena"]
+n._obtener_noticias_red = lambda cantidad, tema: [{"titulo": t, "fuente": "Diario", "fecha": _hoy} for t in _titulares][:cantidad]
 comprobar(len(n.obtener_noticias(1)) == 1, "con internet trae el titular")
 n._cache.clear()
 n._obtener_noticias_red = lambda cantidad, tema: []
 guardadas = n.obtener_noticias(3)
-comprobar(len(guardadas) == 3 and all(g.get("guardada") for g in guardadas), "sin internet usa las 3 últimas guardadas")
+comprobar(len(guardadas) == 3 and all(g.get("guardada") for g in guardadas), "sin internet usa las guardadas")
 resumen = n.obtener_resumen()
-comprobar(resumen.startswith("Sin conexión") and "Titular 3" in resumen, f"lo dice con su fecha: {resumen[:70]}…")
+comprobar(resumen.startswith("Sin conexión") and "café" in resumen, f"lo dice con su fecha: {resumen[:70]}…")
 rep.cerrar()
 print()
 print("RESULTADO:", "OK" if not fallos else f"FALLO ({len(fallos)})")

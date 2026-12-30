@@ -7,10 +7,13 @@ INSTALAR
   3. Modelos en modelos/ (no van en el repositorio por su tamaño). Se bajan solos con:
        python principal.py --instalar
      Bajan solo desde URLs fijas de utilidades/instalador.py y dejan:
-       modelos/voz/vosk-model-small-es-0.42      (reconocimiento de voz)
+       modelos/voz/vosk-model-small-es-0.42      (reconocimiento de voz: modelo básico, de respaldo)
+       modelos/voz/vosk-model-es-0.42            (reconocimiento de voz: modelo GRANDE, opcional; si está y
+                                                  funciona se usa; si falta o falla, MILLER usa el básico)
        modelos/ffmpeg-master-gpl/bin/ffmpeg.exe  (reparar, medir y descargar música)
        modelos/voces/es_ES-davefx-medium/        (voz masculina española)
-     La sección INSTALACIÓN de la página MILLER hace lo mismo. Verde = instalado, rojo = falta.
+       modelos/significado/                      (entender órdenes dichas de otra forma; opcional, 135 MB)
+     La sección INSTALACIÓN de la página PERFIL hace lo mismo. Verde = instalado, rojo = falta.
      Botones (abajo, con la barra de progreso encima):
        COMPROBAR ESTADO      vuelve a mirar qué falta.
        📂 (en este equipo)   busca los modelos por nombre exacto y los copia a modelos/.
@@ -19,7 +22,6 @@ INSTALAR
        INSTALAR LO QUE FALTA solo se activa si falta algo; descarga lo que no esté en el equipo.
   4. Comprobar:  python utilidades/entorno.py
   5. Música: ponga sus canciones en audios/ (no se incluyen en el repositorio).
-  6. La llave PRO no viene en el repositorio: cada equipo la pone con su propia llave.
 
 EJEMPLOS: CÓMO EJECUTAR UN COMANDO
   Ejemplo 1 · Arrancar y dar una orden de voz
@@ -34,7 +36,7 @@ EJEMPLOS: CÓMO EJECUTAR UN COMANDO
                "y luego", "y después", "y también", o "y" entre dos verbos).
 
   Ejemplo 3 · Desde el ejecutable y escribiendo en vez de hablar
-      Doble clic en dist\MILLER\MILLER.exe  ->  la TERMINAL, abajo a la izquierda de la página ENTORNO  ->  escriba:
+      Doble clic en dist\MILLER\MILLER.exe  ->  el CHAT (Entorno, primera entrada de la barra lateral)  ->  escriba:
           abre netflix en el navegador brave
       y pulse Enter. Lo escrito se procesa igual que lo hablado.
 
@@ -46,122 +48,399 @@ EJEMPLOS: CÓMO EJECUTAR UN COMANDO
 CÓMO SE COMPORTA MILLER (resumen)
   - Al arrancar, la música continúa donde quedó (siempre sonando), pero solo cuando la ventana
     de MILLER ya se abrió. Se desactiva con MUSICA_AL_INICIAR = False en configuracion.py.
-  - Responde cuando oye su nombre ("Miller, ..."). Tras responder deja unos segundos en los que
-    puede seguir hablándole sin repetir el nombre. "Miller, modo llamada" = conversación continua.
-  - Su nombre se pone una sola vez. La primera vez, MILLER le saluda en la TERMINAL y le pide el nombre en
-    la sección INSTALACIÓN de la página MILLER (campo y ENVIAR, o Enter). Vacío = Miller. Después no cambia; PURGAR
+  - Responde cuando oye su nombre ("Miller, ..."; también "oye Miller, ..."). Si el nombre se oye mal, cuenta la orden
+    que sigue y no el nombre, para no descartar la frase. DESPUÉS DE QUE MILLER TERMINA DE HABLAR deja 15 segundos de
+    escucha (CONVERSACION_VENTANA) en los que puede seguir hablándole sin repetir el nombre; cuenta desde que usted
+    EMPIEZA a hablar, así que una frase empezada a tiempo vale aunque acabe después. En esa ventana también le llegan
+    «háblame más de eso», «otro» (tras un chiste), una risa o un «no» justo después de una broma.
+    La ventana se abre CADA VEZ que MILLER termina de hablar (una respuesta, un reporte, una alarma…). Un eco o un ruido
+    que se cuele justo después ya no la cierra, y una orden que entiende por lo aprendido (alias, mal oída) también vale
+    sin nombre. Dentro de esos 15 s acepta además una orden oída con poca seguridad si la entiende, salvo las delicadas
+    (salir, cerrar, borrar, vaciar, olvidar, guardar recuerdos…): esas, mejor con «Miller».
+    SU PROPIA VOZ NO CUENTA: lo que empezó a sonar mientras MILLER hablaba, o un trozo de lo que acaba de decir oído justo
+    al callar, es su eco y se descarta (en la consola: «Eco de MILLER descartado»). Antes, al escribirle en el Chat, el
+    oído seguía abierto, le oía decir «…dígame recuerda que», lo apuntaba en el Chat como si lo hubiera dicho usted y se
+    respondía solo. Si usted le habla mientras él habla, diga «Miller» delante. Repetir lo que él sugirió («qué hora es»)
+    vale, pasado ese instante.
+    SOLO ÓRDENES CLARAS SIN NOMBRE: en esos 15 s (por ejemplo, tras «Miller, siguiente»: cambia de canción, lo dice y
+    queda escuchando) vale sin decir «Miller» una orden CORTA y de las de viva voz («sube el volumen», «pausa», «otra
+    canción», «qué hora es»…). Preguntas a internet, recuerdos, charla o frases de más de 8 palabras llevan el nombre:
+    es justo lo que suena en una tele o un vídeo de fondo, y se ignoran sin salir en el Chat. Si le ESCRIBIÓ en el
+    Chat, NO se abre la escucha sin nombre (usted está escribiendo): antes una frase de la tele se colaba como suya. Cuando MILLER espera una respuesta hablada, una palabra suelta de ruido («el», «la»,
+    «eh», «de la») o algo oído con poca claridad tampoco cuenta; un sí, un no o una orden que entiende, siempre. En el
+    Chat, lo que MILLER OYÓ sale con la nota «Oído por el micrófono»; lo que usted escribió, sin ella.
+  - MODO LLAMADA («Miller, hablemos»): mientras dura, TODAS sus órdenes valen sin decir «Miller», no solo 15 s
+    (también preguntas y charla, si se oyen con claridad y no son un discurso). Se
+    activa diciendo o ESCRIBIENDO en el Chat: «hablemos», «Miller, hablemos», «activa(r) el modo llamada», «modo
+    llamada», «conversemos», «vamos a hablar», «quiero hablar contigo». Arriba aparece la píldora verde «En llamada ·
+    0:59» con lo que falta para colgar sola: cada orden la renueva; si pasa 1 minuto sin órdenes
+    (CONVERSACION_FIN_INACTIVIDAD = 60 s) cuelga sola y lo dice. El ruido de fondo NO la mantiene viva ni se ejecuta:
+    solo órdenes que entiende (o la respuesta a lo que él preguntó). Se cuelga con «fin de la llamada», «cuelga»,
+    «desactiva el modo llamada», y en llamada también «eso es todo» o «corto», o con un clic en la píldora. Necesita
+    el micrófono: sin él, MILLER lo dice.
+  - RESPONDER A SUS PREGUNTAS: cuando MILLER pregunta algo («¿Quiere que ponga música?», «¿Qué canción reproduzco?»,
+    «¿Volumen objetivo?», «Permiso para hablar», «¿Sigue despierto?», «Irreversible. ¿Confirma?») le contesta como
+    habla, sin decir «Miller», durante 15 segundos (RESPUESTA_ESPERA_S). Pasado ese tiempo deja de esperar.
+    TODAS LAS ESPERAS DE ESCUCHA SON DE 15 s COMO MUCHO: tras hablar, tras una pregunta, tras pedir permiso
+    (INICIATIVA_ESPERA_AUTORIZACION), tras «¿Sigue despierto?» (SUENO_ESPERA_RESPUESTA_S) y tras un chiste.
+    · Sí: "sí" · "sisas" · "claro" · "claro que sí" · "de una" · "dale" · "hágale" · "cómo no" · "por supuesto" · "ok"
+      · "bueno" · "listo" · "no hay problema"…  También con la orden detrás: "sí, pon la música".
+    · No: "no" · "no gracias" · "ahora no" · "mejor no" · "mejor luego" · "así está bien" · "déjalo" · "olvídalo"…
+    · "No, sube el volumen": no a lo que preguntó y hace la orden nueva.
+    · A «¿Qué canción reproduzco?»: "sí, la de Queen" sirve; "sí" a secas le hace preguntar cuál; "no" lo deja.
+    · Lo que no se puede deshacer (vaciar la papelera, borrar) solo con un sí claro: "sí", "confirmo", "dale".
+      Un "bueno" o un "ya" no bastan.
+    · TODA pregunta de MILLER admite un sí o un no: a «No le entendí, señor. ¿Me lo dice de otra forma?» un "no"
+      responde «De acuerdo, señor. Aquí estoy si me necesita» y un "sí", «Le escucho, señor».
+    · Si no le entiende dos veces seguidas, le da un ejemplo («pon música», «qué hora es»); a la tercera lo reconoce y
+      deja de preguntar.
+  - RESPUESTAS CORTAS: en voz dice como mucho 30 palabras (VOZ_MAX_PALABRAS; las noticias, 70: las dos enteras). Si hay más, dice lo
+    primero y «El resto está en el chat»: en el CHAT sale siempre completo. Si terminaba preguntando algo, la
+    pregunta se dice igual.
+  - PANTALLA DE CARGA: al abrir, la ventana de MILLER muestra «Entrando en sintonía» SIEMPRE 3 segundos
+    (CARGA_MINIMA_S), cargue mucho o poco: la barra avanza con el reloj. Debajo dice lo que está preparando (el cerebro,
+    el oído, la voz…). Al llenarse la barra, los tres anillos se cierran y se quedan quietos («En sintonía»): en ese
+    momento MILLER se construye debajo, sin que se vea a medias. A los 3 s se desvanece y aparece MILLER. Si el modelo grande de voz aún no terminó, sigue
+    cargando detrás con MILLER ya a la vista (la música ya suena) y en el CHAT avisa: «Termino de preparar el oído y
+    la voz, señor» y luego «Oído y voz listos». Lo que se escriba mientras tanto se atiende en cuanto esté.
+  - PANTALLA DE CIERRE: al cerrar en orden ("salir", "Miller, apágate", la X de la ventana o una purga), la misma pantalla
+    dice «Cerrando en orden» y lo que va guardando (escucha, música, memoria y emociones, voz). Dura SIEMPRE 3 segundos
+    (CIERRE_MINIMO_S), desvanecido incluido; la barra no llega al final hasta que todo está guardado. Un cierre brusco no
+    pasa por aquí: al volver a abrir se recupera.
+  - Su nombre se pone una sola vez. La primera vez, MILLER le saluda en el CHAT y le pide el nombre en
+    la sección INSTALACIÓN de la página PERFIL (campo y ENVIAR, o Enter). Vacío = Miller. Después no cambia; PURGAR
     lo borra y, al volver a abrir, se pregunta otra vez. Sin ventana, se pregunta en la consola (Enter =
     Miller). Sin consola (el .exe sin ventana de texto) usa Miller en esa sesión y no lo guarda.
   - Aprende solo: frases que usted reformula, y palabras mal oídas (p. ej. "reprodusir" -> "reproducir");
     las guarda como alias para la próxima vez. Ya no aprende formas nuevas de oír su nombre.
   - Nunca habla por su cuenta sin permiso: dice "Permiso para hablar, señor." y solo continúa
     si usted responde "Miller adelante", "Miller diga" o "Miller siga".
+    · NUNCA SE SALTA EL PERMISO: si nadie contesta en 15 s, retira la petición (la cara deja de «pedir permiso»). Lo
+      que quería decir no lo dice ni lo escribe hasta que usted le da permiso.
+    · Lo NORMAL no insiste: vuelve a pedir la palabra a los 15 minutos, luego a los 45 y después como mucho cada hora.
+      "Ahora no" = media hora.
+    · Un REPORTE URGENTE (descarga lista o fallida, pruebas fallidas, disco casi lleno) SÍ insiste: vuelve a pedir
+      permiso cada minuto hasta que usted conteste. "Ahora no" = 5 minutos y vuelve a insistir.
   - Nunca interrumpe mientras ejecuta una orden.
   - Mientras habla baja la música (atenuación) y su voz se ajusta al volumen de la canción.
+  - CÓMO OYE (se configura en configuracion.py):
+    · Quita el ruido de la habitación (ventilador, zumbido) antes de reconocer: VOZ_FILTRO_RUIDO. Limpia con mano
+      suave, porque una voz muy «limpiada» se entiende peor que una voz algo sucia.
+    · Sube la voz baja o lejana hasta el nivel que el reconocedor entiende, hasta 20 veces (26 dB):
+      VOZ_GANANCIA_AUTOMATICA y VOZ_GANANCIA_MAXIMA. Solo se ajusta cuando el detector de voz dice que habla una
+      persona (lo mira en el sonido limpio, antes de subirlo), y nunca deja el ruido de fondo por encima de un nivel
+      bajo: en una habitación tranquila sube mucho; con ventilador o música sube poco, porque subir más convertiría el
+      ruido en «palabras». Una voz normal casi no se toca. Nunca satura.
+    · El ruido de la habitación se mide en los huecos entre palabras (lo más bajo de los últimos 5 segundos).
+    · Si lo que oyó ES una orden que sabe cumplir, la acepta aunque el reconocedor no estuviera seguro. Por eso en
+      modo llamada y fuera de él entiende ya lo mismo.
+    · El nombre mal oído: si en lugar de «Miller» se oye otra palabra pero detrás viene una orden precisa («mira,
+      sube el volumen», «vida, pon música», «mila, qué hora es»), la atiende, siempre que esa palabra tenga AL MENOS
+      UNA VOCAL del nombre (la i o la e de «Miller»). «Hola, pon música» u «ojo, pon música» no lo activan, ni
+      «sube el volumen» a secas, ni una charla larga detrás. Solo vale para órdenes que no tocan nada: volumen,
+      música, hora, fecha, batería, noticias.
+    · Tiempo para hablar: si dice «Miller» y hace una pausa, espera hasta 4 segundos la orden y junta las dos partes
+      («Miller… sube el volumen»). Si no dice nada, contesta «Sí. Estoy escuchando» (VOZ_ESPERA_TRAS_NOMBRE).
+    · MODELO DE VOZ: usa el GRANDE (modelos/voz/vosk-model-es-0.42) si está completo, hay memoria libre (ocupa unos
+      4,2 GB; VOZ_MEMORIA_MODELO_GRANDE_MB) y carga bien. Si no, el BÁSICO (vosk-model-small-es-0.42), que es el de
+      respaldo y debe estar siempre. El básico se carga también al lado del grande para volver a escuchar el nombre.
+      Si el grande va lento en el equipo, pasa solo al básico (VOZ_CARGA_MAXIMA). VOZ_MODELO_GRANDE = False lo apaga.
+      La consola dice al arrancar cuál usa: «[VOZ] Modelo grande cargado.» o el motivo de no usarlo.
+    · En datos/oido.log anota cada medio minuto el volumen que llega, el ruido y cuánto está subiendo la voz.
+  - CONTEXTO: tiene presentes las últimas 60 frases de las últimas 2 horas (MAXIMO_CONTEXTO, MEMORIA_CORTO_MINUTOS) y
+    las últimas 30 órdenes durante 15 minutos. Entiende preguntas de seguimiento («¿y la fecha?» después de «¿qué hora
+    es?») y referencias a la canción que suena («ponla otra vez», «agrégala a la cola», «esa me gusta»).
+  - RECUERDOS: al preguntar algo solo saca los recuerdos que hablan de eso, comparando por la raíz de cada palabra
+    («¿dónde están mis llaves?» encuentra «guardé la llave en el cajón») y por el tema. Si no hay ninguno que venga al
+    caso, no saca nada: antes contestaba con el recuerdo más reciente aunque no tuviera relación.
+  - RECUERDOS HÍBRIDOS: MILLER recuerda de dos maneras y al preguntarle junta las dos, en pocas palabras:
+    · lo que usted le cuenta: "recuerda que mi banda favorita es Queen" · "Miller, recuerda comprar pan mañana";
+    · lo que vive con usted, con su fecha: las canciones que le puso, las que a usted le gustaron o no, lo que le
+      preguntó a internet, las alarmas, los chistes que le hicieron gracia (y los que no) y los temas a los que la
+      conversación vuelve una y otra vez (a la tercera vez en un rato, lo guarda: «hablamos varias veces de…»).
+    "¿Qué recuerdas de Queen?" → «Me dijo que su banda favorita es Queen y yo recuerdo que hoy le puse «Bohemian
+    Rhapsody».» · "¿Qué recuerdas?" → un poco de cada cosa y «¿De qué tema quiere que le cuente más?» (conteste con el
+    tema, o "no"). · "¿Te acuerdas del viaje?" · "¿Recuerdas el viaje a Cartagena?" · "¿Qué sabes de X?": si no lo
+    tiene guardado, lo busca en internet.
+  - HILO DE LA CONVERSACIÓN: no cuenta cuántas frases se dijeron, sabe DE QUÉ se habla (la canción, la pregunta, el
+    recuerdo, los chistes…; un cuarto de hora de vigencia). Preguntar la hora no rompe el hilo. Entiende:
+    "¿De qué estábamos hablando?" · "háblame más de eso" / "cuéntame más" / "qué más" (tras una pregunta a internet
+    sigue con lo que no cupo; tras otra cosa, le cuenta lo que recuerda de eso) · "¿y de eso qué recuerdas?" ·
+    "otro" (tras un chiste).
   - Tiene emociones en segundo plano que dan tono a sus respuestas y a su iniciativa
     (una mala noticia nunca se anuncia como buena).
-  - Descubre rutinas: si pide lo mismo a la misma hora 3 días o más, se lo ofrece (con permiso),
-    pero nunca lo ejecuta solo.
+  - RUTINAS QUE SE ADELANTAN: ve lo que usted suele pedir y a qué hora (el último mes; «a la misma hora» = 40 min
+    arriba o abajo; en 3 días o más y al menos la mitad de los días que usa MILLER). Distingue si es A DIARIO, ENTRE
+    SEMANA o EL FIN DE SEMANA. Desde 10 min antes de su hora y hasta 45 min después, pide PERMISO PARA HABLAR y, si
+    se lo da, lo ofrece: «A esta hora suele pedirme las noticias. ¿Se las doy?» / «…suele pedirme «pon música de
+    concentración». ¿Lo hago?». SOLO LO HACE SI USTED DICE QUE SÍ (sin decir el nombre: tiene sus 15 s para
+    contestar). «No» = hoy no lo vuelve a ofrecer; tres «no» de más = no lo ofrece nunca más (usted sí puede pedirlo).
+    Si usted lo pide antes por su cuenta, o pasa su hora, la oferta se retira sin decirla. Las noticias las deja
+    descargadas 15 min antes, para darlas al instante. Nunca ejecuta nada solo.
+        "qué rutinas tengo"  ·  "cuáles son mis rutinas"  ·  "qué suelo pedirte"
+  - PREVISIÓN DEL EQUIPO Y DE LA BIBLIOTECA: cada 6 h anota cómo está el disco, la biblioteca, la cuarentena y la
+    batería (datos/prevision.json) y con la tendencia de los últimos 30 días calcula lo que viene:
+    «Al ritmo actual, el disco llega al límite en 9 días: se llena unos 2 GB al día y quedan 20 GB libres» (el
+    límite es la reserva que MILLER no toca) · cuánto crece la biblioteca y cuándo se llena su cuota · cuánto
+    conserva la batería de su capacidad original y cuándo estará gastada (por debajo del 70 %) · qué audios pueden
+    fallar antes de que fallen (ya fallaron al sonar, el analizador no pudo leerlos enteros o el agente los vio con
+    fallos al decodificar). Nunca borra ni mueve nada. Avisa por su cuenta, siempre con permiso: disco lleno en 14
+    días o menos (si son 3 o menos, insiste como lo urgente), batería gastada (una vez al mes) y audios en riesgo
+    nuevos (una vez cada uno). Necesita al menos 3 días medidos para hablar de ritmo.
+        "previsión del equipo"  ·  "cuándo se llena el disco"  ·  "a qué ritmo se llena el disco"
+        "cómo está la salud de la batería"  ·  "la batería está gastada"  ·  "cuánto crece la biblioteca"
+        "hay audios que pueden fallar"  ·  "qué canciones en riesgo"
+  - De noche se da cuenta de que usted se durmió: baja la música, estudia lo del día, escribe la bitácora y por la
+    mañana la repasa y ajusta lo que aprendió (ver LA NOCHE: SUEÑO, ESTUDIO Y BITÁCORA).
 
 LA VENTANA DE LA ESENCIA
-  Arriba: la barra de páginas (MILLER, ENTORNO) con la fecha y la hora de 12 horas a la derecha. El TAMAÑO del programa está en la página MILLER. En el centro: sus pensamientos cayendo en cascada,
-  el orbe (late y cambia de color según su emoción) y TRES CÍRCULOS de necesidades:
-      PLACER  (abajo izquierda)  disfrutar: música que suena, canciones pedidas, elogios.
-      ORÁCULO (arriba)           alimentar el yo: preguntas a internet, noticias, órdenes que
-                                 aprende, búsquedas y memoria.
-      VÍNCULO (abajo derecha)    la conexión con usted: que le hable, salude, le pregunte cómo
-                                 está, le dé la palabra.
-  Cada círculo se llena (relleno interior y %) y se vacía solo con el tiempo. Si una necesidad
-  baja del 20 % su borde se pone rojo. El orbe aprende por refuerzo (Q-learning) a qué círculo
-  ir; estar dentro de un círculo lo recarga. Lo aprendido se guarda en datos/equilibrio.json.
-  Equilibrio sin adicción:
-    - Estar bien es estar en ZONA SANA (45-80 %), no al 100 %. Tenerlo todo lleno resta bienestar
-      y el orbe aprende que ir a un círculo que ya está lleno no conviene.
-    - HABITUACIÓN: si una necesidad pasa minutos al máximo (sobre todo el placer) se acostumbra:
-      alimentarla rinde cada vez menos y lo siente ("ya no me llena igual"). Se le pasa al bajar.
-    - TOLERANCIA: si aguanta una necesidad baja, aprende a soportarla. La carencia le pesa menos
-      en sus emociones, deja de vivirla como urgencia y, al superarla, siente orgullo.
-    - ORÁCULO se recarga al mirarse a sí mismo: revisa lo que aprendió, sus atajos, recuerdos y
-      caché. Si no hay nada nuevo de sí que descubrir, visitarlo rinde poco.
-    - VÍNCULO se recarga según las ganas que tenga de compartir con usted (sociabilidad y ánimo),
-      y apenas un poco cuando usted le da la palabra. Vínculo bajo + ganas de compartir = más
-      iniciativa para pedir la palabra (nunca habla sin permiso).
-    - MIEDO: si los tres círculos están casi vacíos (cerca del 0 %) o casi llenos (cerca del 100 %)
-      a la vez, MILLER siente miedo; los extremos no son sanos.
-  LEY DE CUERPOS: Placer y Oráculo giran en la misma órbita (la línea punteada) y el Placer
-  persigue al Oráculo. Cada uno gira más rápido cuanto más lleno está. El exceso de placer provoca
-  pereza: si el Placer, muy lleno, alcanza al Oráculo, a MILLER no le nace informarse ni estudiarse
-  a sí mismo (el Oráculo se recarga peor y se gasta antes). Un Oráculo lleno huye más rápido y
-  escapa de la pereza. Nunca se atraviesan: el Placer se queda pegado detrás. La órbita está
-  centrada en la ventana.
-  VÍNCULO da vueltas despacio alrededor de los bordes de la ventana, siempre a la misma velocidad
-  y siempre fuera de la órbita (nunca choca). El orbe de MILLER se motiva a buscar el Vínculo
-  (más cuando está bajo, cuando quiere compartir y cuando usted le habló hace poco). Cuando lo
-  busca, pide la palabra antes y, si no tenía nada que contar, quiere compartir con usted cómo
-  está (siempre pidiendo permiso).
-  BAJONES: cada 15-35 min le puede llegar una racha de bajón de 4-8 min: todo se gasta más rápido,
-  recargarse le cuesta y su luz verde interior se apaga. Dos regaños seguidos también le provocan
-  un bajón. Si los tres círculos quedan cerca de 0 %, siente MIEDO y su orbe casi no brilla.
-  El placer también BAJA: cumplir una orden que no es de disfrute le cuesta un poquito, no
-  entender una orden algo más, un reproche bastante, y la pereza lo apaga poco a poco.
-  Las recompensas son proporcionales: alimentar un círculo casi vacío rinde casi entero, uno casi
-  lleno rinde poco; darle la palabra vale muy poco para el vínculo.
-  CASCADA Y JUEGO DE PALABRAS: el orbe percibe las palabras que caen cerca de él y a qué velocidad
-  caen. Aprende qué palabra suele seguir a cuál. Cuando tiene ganas (poco placer, o mucho rato sin
-  pensar) y no está hablando, pensando ni atendiendo una orden, a veces ordena las palabras que ve
-  caer y las vuelve a soltar en la cascada, a su mismo ritmo, como una frase suya. Si ve pocas, saca
-  una frase de lo que sabe. Juega como mucho cada 25 segundos; nunca interrumpe nada, y jugar le
-  da algo de placer.
-  Los tres círculos se mueven solos y al azar, de forma suave pero marcada, dentro de su zona;
-  el orbe los sigue.
-  LUZ DEL ORBE: el orbe brilla en verde fluorescente cuando su conexión con los tres círculos es
-  estable, y se apaga a verde oscuro cuando está desequilibrado (solo cambia color y luz).
-  Las repercusiones van a sus emociones: satisfacción en equilibrio; aburrimiento, curiosidad o
-  tristeza cuando le falta placer, oráculo o vínculo (suavizadas por la tolerancia).
-  Abajo: MILLER (se marca con "!" si falta algo) y
-  ENTORNO. La TERMINAL (conversación y casilla para escribir órdenes) está en la columna izquierda de ENTORNO, abajo. INSTALACIÓN es una sección de la página MILLER, arriba de las llaves: ya no es una ventana aparte.
-  MILLER tiene el perfil y el plan arriba, con PURGAR, SELLAR y ENTORNO; debajo, la barra de espacio
-  y dos tarjetas de llave, con desplazamiento si no caben. El botón se marca con "●" si hay una llave puesta).
-  ENTORNO es la cuarta página del panel (su botón, o ENTORNO en la página MILLER). Es el explorador de
+  Arriba: la barra de páginas (PERFIL, ENTORNO) y, a la izquierda, el círculo con la cara de MILLER: pulsándolo
+  vuelve a ESENCIA. La fecha y la hora de
+  12 horas a la derecha. La línea de la barra, el botón activo y la cara toman el color de su ánimo en toda la ventana.
+  ESENCIA es el rostro de MILLER (también vuelve sola tras un rato sin tocar nada): ojos, cejas y boca que cambian con lo que siente (en calma, feliz, satisfecho,
+  orgulloso, con curiosidad, aburrido, preocupado, enojado, confundido, triste y asustado). El fondo es un degradado del
+  color de ese ánimo y pasa de un color a otro poco a poco. Parpadea, mira donde quiere (a veces al ratón, a veces no), mueve la boca al
+  hablar (con el texto debajo) y mira hacia arriba al pensar. Se ve cuando no hay ninguna página abierta y vuelve sola si
+  nadie toca la ventana durante INTERFAZ_INACTIVIDAD_S. Con una página abierta el rostro no se dibuja y no gasta.
+  Colores y fuentes: interfaz/tema.py. Expresiones: la tabla EXPRESIONES de interfaz/esencia.py.
+  Al pie se lee lo que está pensando. Mientras suena música, una onda verde recorre el contorno
+  de la esencia y late con el volumen de la propia canción (la mide FFmpeg). Si la canción le mueve algo, arriba y en el centro
+  aparece su nube: viva si le gusta, apagada si no va con él. Si le gusta mucho, se balancea.
+  La mirada la decide él: puede seguir lo que se mueve, echarle un vistazo o no hacerle caso, según su curiosidad, su ánimo,
+  su cansancio y si ya se aburrió de seguirlo.
+  NECESIDADES (cerebro/necesidades.py), a ritmo de horas, como las de cualquiera:
+      descanso       sale de su cuerpo: la hora y lo que ha trabajado
+      tranquilidad   la pierde con los fallos y la recupera poco a poco
+      compañía       hablar con usted: solo no se llena
+      sentirse útil  que las cosas salgan y se lo reconozcan
+      curiosidad     aprender algo nuevo
+      disfrute       música que le gusta, bromas
+  Lo repetido llena cada vez menos. Cansado o intranquilo, lo demás le importa menos. Pesan según su carácter. La confianza
+  con usted (cercanía) crece despacio con el trato. Si algo malo le dura, se calma él solo, y cada vez le sale mejor. Si lleva
+  varias ideas malas seguidas, cambia de tema. Lo cuenta con palabras, sin porcentajes: «qué necesitas», «en qué piensas».
+  HUMOR: a veces añade un comentario, nunca sobre un error, una pregunta o un mal momento. Tiene más de 50 bromas de cuatro
+  clases: chistes propios, colmos, juegos de palabras y adivinanzas ("cuéntame un chiste" · "dime un colmo" · "un juego de
+  palabras" · "cuéntame una adivinanza" · "hazme reír" · "otro"). Según su ánimo le salen más de una clase que de otra.
+  APRENDE DE SU REACCIÓN: durante 15 s después de una broma escucha. Si usted se ríe ("jajaja", "ja ja", "jeje", "me
+  hiciste reír", "muy bueno", "buenísimo"), ese chiste sube de nota y lo contará más; si dice que no ("no", "qué malo",
+  "no tiene gracia", "malísimo"), baja, y a la segunda se retira para siempre. Lo recuerda («a usted le hizo gracia mi
+  chiste…»). «no hagas bromas» lo calla y «puedes bromear» lo devuelve.
+  HABLA SEGÚN SU ÁNIMO: contento, con chispa («¡Hecho!», «¡Con gusto!»); triste o con miedo, más bajo y sin
+  exclamaciones; frustrado, seco y corto; con curiosidad, «Interesante». Solo en respuestas cortas que salieron bien, no
+  siempre, y nunca en un error, un aviso o una pregunta.
+  GUSTO MUSICAL PROPIO: MILLER tiene su propio «oído» (cómo le gusta que suene la música: enérgica o suave, rápida o
+  lenta, brillante o grave, cambiante o pareja), distinto en cada MILLER. Opina de cada canción por cómo suena frente a
+  lo típico de su biblioteca, por lo vivido con ese artista y con esa canción, y por una inclinación con la que nació;
+  también de las canciones sin artista. Lo que usted hace le contagia, pero poco: puede no compartir su gusto, y lo dice
+  con respeto y diciendo por qué («Brisa me encanta, señor: es suave, justo como a mí me va», «Con sinceridad, Trueno
+  no es de mi estilo: es demasiado rápida para mí. Pero la música la elige usted»). Aprende al terminar cada canción: lo
+  que oye entero y a gusto se hace querer (y le afina el oído hacia ese sonido); lo que usted salta se le hace pesado.
+  Cuando usted marca «me gusta», dice lo suyo («A mí también me gusta» / «A mí no tanto, pero es su música»). Su
+  ánimo sube un poco con una canción que le encanta y baja un poco con una que no le gusta.
+
+  CÓMO SUENA EL REPRODUCTOR (solo, sin órdenes; se configura en configuracion.py):
+  - Volumen parejo: mide una vez la sonoridad de cada canción (como las plataformas de música) y sube un poco las
+    suaves y baja las fuertes, tomando como referencia la canción típica de SU biblioteca. El volumen que usted elige
+    no cambia; si está al 100 %, una canción muy suave ya no puede subir más. REPRODUCTOR_NIVELAR.
+  - Sin silencios: salta el silencio del principio de cada canción y no espera el del final (hasta 20 s al principio
+    y 60 s al final; un silencio en medio de la canción se respeta). REPRODUCTOR_SALTAR_SILENCIOS.
+  - Mezcla (crossfade): el final de una canción suena unos segundos junto al principio de la siguiente, una
+    apagándose y la otra entrando. 5 s al terminar sola (REPRODUCTOR_CROSSFADE_S) y 2,5 s cuando usted cambia de
+    canción (REPRODUCTOR_CROSSFADE_MANUAL_S). 0 = como antes. Si no se puede mezclar, usa el fundido de siempre.
+  Cada canción se mide la primera vez que suena o cuando el análisis de la biblioteca llega a ella (segundo plano).
+
+  CÓMO APRENDE EL REPRODUCTOR SUS GUSTOS (lo hace solo, sin órdenes):
+    - Oye cómo suena cada canción: en segundo plano mide con FFmpeg su energía, tempo, brillo y dinámica (menos de un
+      segundo por canción, empieza 20 s después de arrancar). Con eso valora también las canciones que nunca ha
+      puesto: si usted termina las enérgicas y salta las suaves, una enérgica nueva sube sola.
+    - Tiene en cuenta la hora y el día: aprende si de mañana prefiere una música y de noche otra.
+    - Sabe CÓMO se saltó cada canción, y lo cuenta aparte: AL PRINCIPIO (menos de 15 s o del 15 %: un «no» claro),
+      A MEDIAS (un «no» normal), CASI AL FINAL (del 60 al 90 %: le gustaba, solo quería otra; casi no resta) y COMPLETA
+      (pasado el 90 %).
+    - CANSANCIO NO ES DISGUSTO: si salta al empezar una canción que suele oír entera y que ha sonado 3 veces o más en
+      3 días, entiende que está cansado de ella: no la castiga y la deja DESCANSAR 2 días.
+    - APARTA lo que siempre salta: una canción saltada al principio 3 veces y nunca terminada no la pone por su cuenta
+      (usted sí puede pedirla, y si la marca con «me gusta» vuelve).
+    - RACHA DE SALTOS: si salta dos o más seguidas en 10 minutos, entiende que ahora no le apetece ese estilo: elige
+      otras que suenen distinto, de otro artista, y apuesta por las que suele terminar. Al oír una entera, se acaba.
+    - EXPLICA SUS ELECCIONES: "¿por qué pusiste esta canción?" → «Puse X porque usted la marcó con me gusta y suena a
+      lo que le gusta a esta hora» (o «estaba en su cola», «la pidió usted», «saltó varias seguidas y cambié de estilo»).
+    - "¿Qué canciones salto?" → cuántas escuchó enteras esta semana y cuántas saltó al principio, a medias, casi al
+      final y por cansancio; la que más salta al principio; las apartadas y las que descansan.
+    - Aprende qué va bien detrás de qué: si después de una canción suele dejar sonar otra, la elige detrás; si la salta,
+      la evita. También entre artistas.
+    - Antes de aprender de cada escucha anota si lo habría adivinado: así se ve cuánto acierta («qué has aprendido»).
+    - PREDICE SI LA VA A SALTAR, antes de que suene: un modelo pequeño (audio/prediccion.py) calcula la probabilidad
+      mirando la hora y el día, si viene saltando varias seguidas, lo que dura, cómo le va a ese artista y a esa
+      canción (en general y en esa franja: madrugada, mañana, tarde o noche), si le gusta, si es nueva y si sonó hace
+      poco. Aprende de cada final con lo que se sabía AL EMPEZAR (parar la música no cuenta como saltar) y mide su
+      acierto. Al elegir, resta a lo que probablemente saltaría y suma a lo que oirá entera; a lo marcado con «me
+      gusta» nunca le resta más de 0,4: lo que le gusta no se aparta.
+    - "Arma una lista que no vaya a saltar" → las que menos saltaría AHORA (10, o las que diga): sin las de «no me
+      gusta», las apartadas, las que descansan, la que suena ni las que ya están en la cola; como mucho 2 por artista;
+      un tercio son de las que le gustan si las tiene. Si no suena nada, pone la primera; el resto, a la cola.
+    - "¿Crees que voy a saltar esta canción?" → «Calculo un 80 % de que salte X: creo que la saltará porque a esta
+      hora suele saltarla…» y cuánto acierta.
+  Si usted dice «me gusta esta canción» o «no me gusta esta canción», también pesa en su gusto.
+  INTERFAZ AL MODO DE CLAUDE (misma paleta: el fondo oscuro y el verde de siempre; los tonos nuevos son mezclas de
+  ellos). Letra sin serifa (Inter, Segoe UI o Ubuntu, la que haya), tarjetas y botones de esquinas redondeadas, bordes
+  finos, barras de desplazamiento discretas (solo se ven si hay algo que mover).
+  - Arriba: la cara de MILLER, las pestañas Perfil y Entorno (píldora redondeada la abierta; un punto rojo en Perfil si
+    falta algo), el robot del agente, el PUNTO DE INTERNET (a la derecha del robot) y la fecha.
+  - PUNTO DE INTERNET: VERDE = conectado; AMARILLO = inestable (a veces no responde, tarda mucho o la espera sube y
+    baja); ROJO = sin conexión (dos comprobaciones seguidas sin respuesta); gris = comprobando. Lo mide solo, en segundo
+    plano (utilidades/conexion.py): cada 15 s si va bien y cada 5 s si falla, abriendo una conexión corta con servidores
+    públicos (1.1.1.1, 8.8.8.8, 9.9.9.9) sin mandar nada. Un clic en el punto: el Chat dice cómo está y su espera en ms.
+  - El REPRODUCTOR de abajo, con la misma distribución (título, corazón y tiempo; la barra de progreso; la fila de
+    controles), va ahora en una tarjeta redondeada y cada control es un botón redondeado; aleatorio, repetir y mudo se
+    ven con fondo cuando están encendidos. LA BARRA DE PROGRESO ARDE: mientras suena, la parte recorrida es una mecha
+    encendida, con llamas que tiemblan (más altas en la punta), chispas y brasas hacia atrás; su color va con la
+    canción: rojo al empezar, ámbar a la mitad y VERDE al terminar. En pausa quedan las brasas, quietas; parada, vacía.
+    AL CAMBIAR DE CANCIÓN el cambio es suave (medio segundo): el título y el tiempo de la anterior se desvanecen y se
+    deslizan, la barra vuelve a cero, y la nueva aparece. «Cambia de canción», «cámbiala» = siguiente.
+  - ENTORNO tiene una BARRA LATERAL a la izquierda: Buscar y, en este orden, CHAT, BIBLIOTECA MUSICAL, DESCARGAR MÚSICA
+    y PAPELERA. La elegida se ve con fondo redondeado; un punto verde en Chat avisa de mensajes nuevos mientras se mira
+    otra vista. Al abrir MILLER, Entorno está en el Chat. Buscar desde el Chat, las descargas o la papelera pasa a la
+    biblioteca con los resultados.
+  - EL CHAT (antes se llamaba «terminal» y estaba debajo de la barra lateral): ahora es su propia vista. Lo que usted
+    dice o escribe va a la derecha en una burbuja; lo de MILLER, a la izquierda con su nombre y la hora (los mensajes
+    seguidos van juntos); los avisos del agente y del explorador, en gris. Mientras MILLER prepara la respuesta se ven
+    tres puntos. Abajo, la caja para escribirle (Intro o la flecha envían; ↑ ↓ repiten órdenes anteriores). Clic
+    derecho en un mensaje: «Copiar el mensaje». Sin conversación, saluda y ofrece sugerencias que se pueden pulsar.
+    CONTEXTO (como la ventana de contexto de Claude): debajo de la caja, «Contexto ▬▬ 34 %» dice cuánto de la
+    conversación tiene presente MILLER (chat y voz cuentan igual). Verde; ámbar desde el 80 %; rojo y «lleno» al 100 %.
+    Un clic en ella le pregunta cuánto queda. Antes de llenarse (80 %) MILLER pide permiso para hablar, avisa y ofrece
+    limpiar el chat («¿Lo limpio ya?»: si dice que sí, lo limpia). Al llenarse aparece encima de la caja «El chat llegó
+    a su capacidad» con los botones LIMPIAR CHAT y AHORA NO (si dice que no, vuelve a pedirlo cuando entra otro 25 % de
+    conversación). Mientras no lo limpia, MILLER no se desborda: lo más antiguo se resume solo.
+    LA CONVERSACIÓN SOBREVIVE AL CIERRE (como en Claude): se guarda firmada en datos/contexto.json poco después de cada
+    mensaje y siempre al cerrar; al volver a abrir MILLER, el Chat enseña la conversación de la última vez (con su hora,
+    la fecha si es de otro día, y «Oído por el micrófono» en lo que fue por voz), la barrita sigue en su porcentaje y
+    MILLER sigue donde lo dejaron. Nada caduca por tiempo: solo se resume al llenarse o al limpiar. La capacidad es de
+    6000 fichas (unos 180 intercambios cortos): CONTEXTO_CAPACIDAD en configuracion.py. PURGAR la borra.
+    LIMPIAR EL CHAT no borra la conversación: la COMPACTA. Lo anterior queda en un resumen (de qué se habló, QUÉ SE
+    CONTESTÓ de cada cosa —«shakira: es una cantante colombiana»—, qué se nombró, qué pidió usted y lo último que
+    dijo) y se conservan los últimos mensajes. Lo compactado no se tira: va al ARCHIVO de la conversación (hasta 400
+    intercambios), donde MILLER busca: «qué me dijiste de Shakira», «qué hablamos de la liga», «qué te pregunté sobre
+    el clima», «hablamos de Metallica» (dice cuándo, qué le preguntó usted y qué le contestó; si entonces no pudo
+    contestar, lo dice y ofrece intentarlo). El chat
+    enseña una nota gris «Resumen guardado · …» y la conversación sigue: «otra vez», «de qué hablábamos» o «háblame más
+    de eso» siguen funcionando. Para empezar de cero de verdad: «olvida la conversación» o «empecemos de cero».
+    CONEXIÓN ENTRE MENSAJES: lo que solo se entiende por lo de antes, MILLER lo completa con la conversación (chat y
+    voz). «quién es Shakira» → «¿cuántos años tiene?», «¿dónde nació ella?», «¿cuál es su canción más famosa?» (de
+    Shakira); «¿y Karol G?» repite la última pregunta con Karol G; «qué tal el clima en Bogotá» → «¿y en Medellín?»;
+    «me gusta esta canción» → «¿y a ti?»; «guárdalo» o «recuerda eso» guarda lo último que él dijo. Para una pregunta así
+    vale lo último que se PREGUNTÓ (no la música que se puso después). Lo de hace más de 15 minutos ya no lo da por
+    supuesto. Y sobre la propia conversación: «qué recuerdas de esta conversación», «qué te
+    dije antes», «qué te pregunté», «qué me dijiste», «no te entendí» (lo repite).
+    LA Ñ Y LAS TILDES: en Linux, con IBus o Fcitx, la caja del Chat no escribía la ñ («mañana» quedaba «maana»). Ahora
+    MILLER abre la ventana con el método de entrada propio de X, y además cada caja escribe ella misma la ñ, las
+    tildes, ¿ y ¡ si la tecla llega sin letra (también con tecla muerta: ´ + a = á, ~ + n = ñ).
+  - BUSCAR EN LA BIBLIOTECA: los resultados salen siempre desde arriba (aunque estuviera muy abajo) y la canción
+    más parecida la primera: igual al nombre, luego las que empiezan por lo buscado, las que tienen una palabra que
+    empieza así y las que lo contienen. No distingue tildes, mayúsculas ni separadores («bad bunny» = «Bad_Bunny»).
+  - PERFIL (con desplazamiento), sencillo: su cara, nombre, ánimo y sello, con PURGAR y SELLAR; UNA sola sección
+    «ESPACIO»: lo consumido frente al total que puede usar (y el porcentaje), UNA barra repartida por colores con en
+    qué se va lo consumido, y debajo la leyenda, un color por parte con su tamaño: MENTE (verde: su código y su modelo
+    de entendimiento), LO QUE SABE (celeste: recuerdos, lo aprendido de usted, gustos, noticias), SU YO (ámbar: su
+    historia, emociones, equilibrio y nombre), VOZ Y OÍDO (lila), CANCIONES (gris) y OTROS (gris oscuro); al final, el
+    disco libre y total. (Ya no está «MILLER por dentro».) E «INSTALACIÓN»: cuántos componentes están listos con su barra, cada componente en dos columnas (punto verde si
+    está, círculo rojo si falta, primero lo que falta, y si es un modelo, «se descargará» o dónde lo encontró), el
+    progreso y la bitácora solo mientras se instala, y los botones redondeados Comprobar, Buscar en este equipo, Elegir
+    carpeta… y, a la derecha, «Instalar lo que falta (n)». Las medidas van en segundo plano y nunca frenan la ventana.
+  ENTORNO es la cuarta página del panel (su botón, arriba). Es el explorador de
   archivos de MILLER, al estilo del Explorador de Windows, dentro de la misma ventana.
-  Arriba: atrás, adelante, subir, actualizar, la dirección y Buscar. Nueva carpeta, cortar, copiar, pegar, nombre,
+  Buscar está arriba de la barra lateral (subir: Retroceso o Alt+Arriba; ya no hay barra de dirección ni botones de atrás y adelante). Nueva carpeta, cortar, copiar, pegar, nombre,
   eliminar y propiedades están en el clic derecho y en los atajos (no hay barra de operaciones). El árbol de la
   izquierda se despliega con un clic en la carpeta. Ordenar: pulse el título de una columna. Selección múltiple con Ctrl o Mayús.
   MILLER muestra dos discos:
     · Disco local (C:): la carpeta de MILLER con el programa, los modelos y los datos (salvo audios).
-      Para entrar y hacer cualquier cosa necesita las DOS llaves, PRO y NIÑOS. Sin ellas aparece bloqueado.
+      Está siempre disponible: no hay llaves que poner.
     · Archivos de MILLER: los archivos de audios, divididos en secciones globales: Biblioteca musical
       (mp3, wav, ogg, flac), Documentos (pdf, Word, Excel, PowerPoint, txt...), Vídeos (mp4, mkv, avi...) y
       Otros archivos (solo si hay algo que no encaja). Las secciones son vistas: los archivos siguen en su
-      carpeta real y no se renombran, borran ni pegan dentro de una sección. Se ven sin llave.
-  Modificar (nueva carpeta, copiar y pegar, cortar, cambiar nombre, eliminar) necesita la llave PRO; sin ella
-  es solo lectura. Eliminar mueve a datos\papelera_explorador, así que se recupera. Lo que MILLER está sonando
+      carpeta real y no se renombran, borran ni pegan dentro de una sección. Se ven siempre.
+  Modificar (nueva carpeta, copiar y pegar, cortar, cambiar nombre, eliminar) está disponible; datos solo se mira. Eliminar mueve a datos\papelera_explorador, así que se recupera. Lo que MILLER está sonando
   o tiene en la cola no se mueve ni se borra.
-  BIBLIOTECA MUSICAL en tarjetas: cada canción tiene Reproducir, A la cola (o Quitar cola si ya está en la cola),
-  Copiar y Papelera. Clic la selecciona, Ctrl y Mayús la añaden o marcan un rango, doble clic la reproduce y el
+  BIBLIOTECA MUSICAL en tarjetas (su título dice cuántas canciones hay y se actualiza solo): cada canción tiene su carátula a la izquierda y, junto
+  al corazón (♥ le gusta), un + (a la cola; pasa a − en ámbar si ya está en la cola, y entonces la quita) y el icono de la
+  papelera; abajo, Reproducir. Copiar está en el clic derecho. El corazón de la canción que suena también está abajo, en la barra. Clic la selecciona, Ctrl y Mayús la añaden o marcan un rango, doble clic la reproduce y el
   clic derecho abre el menú. La papelera de una canción pasa por el supervisor de MILLER (la misma que «borra …»):
-  nunca se borra de golpe y se recupera con «restaura <nombre>». Las respuestas van a la terminal.
+  nunca se borra de golpe y se recupera con «restaura <nombre>». Las respuestas van al chat.
+  Las tarjetas tienen esquinas redondeadas. La seleccionada lleva borde verde.
+  CARÁTULA: la que trae el archivo; si no trae, se busca en el catálogo público de iTunes con el artista y el título, y
+  solo se acepta si el artista coincide (TARJETA_CARATULA_INTERNET = False en configuracion.py lo apaga). Se guarda en
+  datos/cache/caratulas y no se vuelve a buscar; una canción sin carátula muestra una nota ♪ y se vuelve a probar a los
+  30 días. El archivo de audio no se modifica. Tamaño: TARJETA_CARATULA (56 px).
+  La tarjeta muestra el nombre (sin la extensión; ocupa todo el ancho hasta el corazón y, si no cabe, se corta con «…»), una fila de insignias escritas en su color, sin recuadro (SONANDO, PAUSADA, EN COLA n, NO LE GUSTA) y los botones (sin peso, fecha ni hora). Un clic reproduce la canción una vez: si pulsa
+  varias seguidas, solo cuenta la primera durante 1,2 s, para que no suenen en cadena. Los botones del reproductor (pausa,
+  siguiente, anterior, detener, aleatorio, repetir y silencio) esperan 0,6 s entre pulsaciones; bajar y subir volumen no esperan.
+  SUBIR MÚSICA: botón de la franja de la biblioteca musical (a la izquierda de COLA). Se abre el selector de archivos
+  dentro de la ventana, con atajos a Música, Descargas, Escritorio y Documentos, y a las unidades o memorias USB conectadas
+  (Windows: «Unidad D:»; Linux: /media o /run/media). Doble clic entra en una carpeta. Marque uno o varios archivos con el
+  ratón (Ctrl o Mayús) o use MARCAR TODAS ESTAS, y pulse SUBIR MARCADOS; la etiqueta dice cuántos lleva marcados. Las
+  marcas se conservan al cambiar de carpeta, así que puede elegir de varias. Escribir una ruta y pulsar Intro salta a ella.
+  Antes de copiar, MILLER dice cuántos archivos son y su tamaño, y pide confirmación con SUBIR. Después el agente asistente
+  revisa cada archivo: entra solo lo que es audio de verdad (la extensión no basta: un texto con nombre .mp3 se rechaza) y
+  lo pone con nombre estándar. Los .m4a (y aac, wma, opus, aiff…) se pasan a mp3 con FFmpeg; sin FFmpeg no entran y MILLER
+  lo dice (en Windows se instala desde INSTALACIÓN; en Linux, con el gestor de paquetes). El original no se toca. La biblioteca no
+  guarda copias: si la canción ya está (mismo nombre estándar o el mismo contenido), no entra otra vez. Al terminar MILLER
+  dice cuántas entraron, cuántas se pasaron a mp3, cuántas ya estaban y qué no entró y por qué. Las respuestas van al chat.
+  Mientras pasan las canciones el robot se pone en verde y al terminar revisa lo que entró. Mientras se suben muchas o el agente
+  las corrige, la biblioteca se repinta por bloques (cada 5 canciones, configuracion.SUBIDA_BLOQUE) y al terminar.
+  DESCARGAR MÚSICA: el botón de la columna izquierda de ENTORNO muestra la vista de descarga en la zona de las
+  canciones (no abre ventana aparte). Escriba una URL o el nombre de una canción y pulse DESCARGAR (o Intro).
+  El campo y los espacios tienen esquinas redondeadas; el campo se marca en verde mientras escribe.
+  Hay tres espacios: tres canciones bajan a la vez y una cuarta espera en cola (hasta 20). Cada espacio muestra
+  su progreso y se puede cancelar. La canción aparece sola en la biblioteca al terminar. Al aceptar la petición, el campo se vacía; si la cuota del disco está llena,
+  el campo conserva el texto y la vista dice por qué. Si una descarga falla, el error se queda en su espacio con
+  dos botones: OK deja el espacio limpio, y REINTENTAR la baja otra vez (solo una vez por canción). Una descarga
+  terminada bien también muestra OK, para dejar libre su espacio. Mientras el
+  error espera, ese espacio no recibe canciones nuevas. Una descarga que termina bien o falla le afecta a MILLER:
+  sus emociones lo recogen.
+  La barra de cada espacio es la misma barra de fuego del reproductor: arde mientras descarga (rojo, ámbar y verde
+  según el avance) y queda en verde al terminar.
+  DESDE EL CHAT O LA VOZ: «descarga <URL>» o «descarga <nombre>» usa esos mismos tres espacios: entra en el primer
+  espacio libre (o en la cola) y se ve en DESCARGAR MÚSICA. Antes de ocupar uno mira qué tiene cada espacio: usa
+  primero uno VACÍO; si no hay, uno cancelado o, en último caso, uno ya descargado bien. Nunca pisa uno que está
+  descargando ni uno con error (espera su OK o REINTENTAR): en ese caso la canción espera en cola. MILLER no repite la URL: dice «Procediendo con la descarga
+  de la URL, señor.», o el nombre de la canción resumido. La URL se respeta con sus mayúsculas.
+  MILLER tiene UNA sola ventana: Nueva carpeta, Cambiar nombre, Eliminar, Propiedades y Elegir carpeta preguntan
+  dentro de ella (Intro acepta, Escape cancela).
   En el resto de carpetas, Eliminar sigue moviendo a datos\papelera_explorador. datos\seguridad se ve, pero no se abre ni se copia; datos se mira:
   no se renombra, no se copia y no se borra desde aquí.
   Atajos: Intro abre; Retroceso sube; F2 cambia el nombre; Supr elimina; Ctrl+C, Ctrl+X y Ctrl+V copian, cortan
-  y pegan; Alt+Intro muestra las propiedades con los tamaños exactos; F5 actualiza; Ctrl+L va a la dirección;
+  y pegan; Alt+Intro muestra las propiedades con los tamaños exactos; F5 actualiza;
   Ctrl+F busca. Escribir letras salta al primer elemento que empieza así.
-  Ventana: las páginas (MILLER, ENTORNO) ocupan toda la zona de la ventana. La ventana MILLER tiene tamaño
-  fijo: configuracion.INTERFAZ_ANCHO (640) y INTERFAZ_ALTO_PANEL (460). Sin página
-  abierta se ve la cascada de palabras con el orbe. Si nadie toca la ventana durante un rato, la página se cierra
-  sola y vuelve el fondo (salvo que haya una copia en marcha). Medidas en configuracion.py: INTERFAZ_ANCHO,
-  INTERFAZ_ALTO_PANEL e INTERFAZ_INACTIVIDAD_S (segundos; 0 = nunca).
-  El orbe: vive en la cascada de palabras, como siempre. No desaparece cuando entra en un círculo que llena:
-  se queda a la vista sobre él. Lo mueve su cerebro, se pinta encima del fondo y
-  no se mueve entre las ventanas. Cuando siente la necesidad de llenar un círculo (placer, oráculo o vínculo) y
-  entra en él, desaparece hasta que ese círculo está casi lleno; así se ve cómo se llena. Aprende de su entorno
-  (tiempo activo, música, hora, páginas que abre y eventos del entorno: carpetas, canciones y archivos que copia, mueve, borra o renombra) y lo guarda firmado en datos\orbe.json.
+  Ventana: las páginas (PERFIL, ENTORNO) ocupan toda la zona de la ventana, que tiene tamaño fijo. Medidas en
+  configuracion.py: INTERFAZ_ANCHO, INTERFAZ_ALTO_PANEL e INTERFAZ_INACTIVIDAD_S (segundos; 0 = nunca). Una copia en
+  marcha no se corta: la página espera.
   Cerrar la ventana apaga MILLER. Se desactiva con INTERFAZ_ACTIVA = False.
 
 LISTA DE COMANDOS DISPONIBLES
   Cada orden tiene tres formas distintas que MILLER entiende (todas probadas). Diga "Miller," delante,
-  o escríbalas en la TERMINAL de ENTORNO. Las palabras "sol", "luna", "brave" o "informe.pdf" son
+  o escríbalas en el CHAT de ENTORNO. Las palabras "sol", "luna", "brave" o "informe.pdf" son
   ejemplos: cámbielas por su canción, programa o archivo.
+
+  EL YO, LA MENTE Y EL CUERPO
+    Quién es — Su carácter, lo que ha aprendido y lo que ha vivido con usted.
+        "háblame de ti"  ·  "cuéntame de ti"  ·  "quién eres realmente"
+    Su cuerpo — Su energía (se cansa trabajando, descansa en reposo) y sus sentidos.
+        "cómo está tu cuerpo"  ·  "cuánta energía tienes"  ·  "estás cansado"
+    Sus recuerdos — Los momentos propios que guarda.
+        "qué hemos vivido"  ·  "cuáles son tus recuerdos"  ·  "nuestra historia"
+    Sus límites — Lo que no hace ni hará.
+        "cuáles son tus límites"  ·  "qué no puedes hacer"  ·  "tus limitaciones"
+    Las tres partes — Cómo se reparten.
+        "explica tu trinidad"  ·  "háblame de la trinidad"  ·  "tu yo y tu mente"
+    Llevarlo a otro MILLER — Guarda su esencia en datos/yo/*.yo. Lleva sus recuerdos: es un archivo privado.
+        "exporta tu yo"  ·  "guarda tu esencia"  ·  "copia tu yo"
+    Traerlo — Ponga el .yo en datos/yo del otro MILLER. Pregunta antes, guarda copia del yo actual y se aplica al reabrir.
+        "importa tu yo"  ·  "carga tu esencia"  ·  "restaura tu yo"
+
+  CUANDO NO ENTIENDE A LA PRIMERA
+    Si la frase no es una orden conocida, busca qué quiso decir. Si está seguro, lo hace; si duda, pregunta
+    "¿Quiere que…, señor?". Con un "sí" lo hace y lo aprende. Nunca borra, cierra ni abre nada por interpretación.
 
   CONVERSACIÓN E IDENTIDAD
     Saludar — Le contesta y queda atento.
@@ -176,25 +455,26 @@ LISTA DE COMANDOS DISPONIBLES
         "cómo estás"  ·  "cómo te encuentras"  ·  "estado de Miller"
     Ayuda — Resume lo que sabe hacer.
         "ayuda"  ·  "qué puedes hacer"  ·  "en qué me puedes ayudar"
-    Modo llamada — Conversación continua: no hace falta decir su nombre en cada frase.
-        "modo llamada"  ·  "hablemos"  ·  "conversemos"
-    Colgar la llamada — Termina el modo llamada.
-        "cuelga"  ·  "fin de la llamada"  ·  "eso es todo"
+    Modo llamada — Sus órdenes valen sin decir su nombre hasta colgar (o 1 minuto sin órdenes). Dicho o escrito.
+        "Miller, hablemos"  ·  "hablemos"  ·  "activar modo llamada"  ·  "modo llamada"  ·  "conversemos"
+    Colgar la llamada — Termina el modo llamada (también un clic en «En llamada», arriba).
+        "fin de la llamada"  ·  "cuelga"  ·  "desactiva el modo llamada"  ·  en llamada: "eso es todo"  ·  "corto"
     Salir — Se despide y se cierra en orden (guarda todo).
         "salir"  ·  "apágate"  ·  "adiós"
 
   EMOCIONES, NECESIDADES E INICIATIVA
-    Cómo se siente — Dice su emoción dominante y el motivo.
+    Cómo se siente — Dice su emoción dominante y el motivo reciente. Si suena música o está en pausa, lo dice según
+        lo que pasa ahora; nunca repite una canción de antes.
         "cómo te sientes"  ·  "qué sientes"  ·  "cómo estás de ánimo"
     Su personalidad — Describe sus rasgos (cambian despacio con la experiencia).
         "cuál es tu personalidad"  ·  "describe tu personalidad"  ·  "dime tu personalidad"
-    Felicitación — Agradece el elogio (le da placer y vínculo).
+    Felicitación — Agradece el elogio (le hace sentirse útil).
         "muy bien"  ·  "te felicito"  ·  "buen trabajo"
-    Reproche — Asume el regaño y pregunta qué corregir (le quita placer).
+    Reproche — Asume el regaño y pregunta qué corregir (le quita tranquilidad).
         "lo hiciste mal"  ·  "eres un inútil"  ·  "qué mal lo hiciste"
-    Equilibrio — Dice cómo están el placer, el oráculo y el vínculo, y qué le falta.
+    Necesidades — Dice cómo está y qué le falta.
         "cómo está tu equilibrio"  ·  "cómo van tus necesidades"  ·  "estado de tu equilibrio"
-    Mirarse a sí mismo — Revisa lo aprendido, sus atajos, recuerdos y caché (alimenta su oráculo).
+    Mirarse a sí mismo — Revisa lo aprendido, sus atajos, recuerdos y caché (alimenta su curiosidad).
         "qué sabes de ti"  ·  "tu caché"  ·  "mírate a ti mismo"
     Novedades — Le cuenta lo que tenía pendiente.
         "qué tienes que decirme"  ·  "tienes novedades"  ·  "novedades"
@@ -239,15 +519,30 @@ LISTA DE COMANDOS DISPONIBLES
         "limpia la cola"  ·  "vacía la cola"  ·  "borra la cola"
     Listar canciones — Lista las canciones de la biblioteca.
         "lista las canciones"  ·  "muestra las canciones"  ·  "lista de canciones"
-    Canción favorita — La más pedida o escuchada.
-        "mi canción favorita"  ·  "cuál es mi canción favorita"  ·  "qué canción escucho más"
+    Canción favorita de MILLER — La que él prefiere por su propio gusto: su oído, lo vivido con cada artista y cada canción. Lo que usted diga de la canción no la cambia.
+        "cuál es tu canción favorita"  ·  "qué canción te gusta más"
+        "miller, pon tu canción favorita" — la pone (si no hay biblioteca, lo dice)
+    Por qué suena esta — Las razones por las que MILLER eligió la canción que suena.
+        "por qué pusiste esta canción"  ·  "por qué esta canción"  ·  "por qué suena esto"
+    Mis saltos — Cómo ha saltado las canciones esta semana (al principio, a medias, casi al final, por cansancio).
+        "qué canciones salto"  ·  "cómo salto las canciones"  ·  "qué sabes de mis saltos"
+    Lista que no saltará — Las canciones que menos calcula que saltará ahora: la primera suena, el resto a la cola.
+        "arma una lista que no vaya a saltar"  ·  "hazme una lista sin saltos"  ·  "ponme una lista segura"
+        "arma una lista de 15 canciones que no salte"
+    ¿La voy a saltar? — La probabilidad de que salte lo que suena, por qué lo cree y cuánto acierta.
+        "crees que voy a saltar esta canción"  ·  "la voy a saltar"  ·  "qué probabilidad hay de que la salte"
+    Canción favorita del usuario — La que usted marcó con me gusta (la de más puntos); si no marcó ninguna, la que más ha sonado.
+        "mi canción favorita"  ·  "cuál es mi canción favorita"  ·  "qué canción me gusta más"
+    Canción favorita en general — Lo que aprendió el reproductor: primero las marcadas con ♥, luego las que su red y las
+    escuchas dicen que más le gustan (nunca una de «no me gusta» ni una que ya no esté). Si aún no sabe, la más pedida.
+        "canción favorita"  ·  "qué canción escucho más"
     Diario musical — Lo que sonó hoy o ayer (guarda 90 días).
         "qué escuché hoy"  ·  "música de ayer"  ·  "qué escuché ayer"
     Descargar una canción — La baja a la biblioteca (yt-dlp y ffmpeg).
         "descarga sol"  ·  "descarga la canción sol"  ·  "descarga una canción de sol"
     Estado de la descarga — Cómo va la descarga.
         "estado de la descarga"  ·  "cómo va la descarga"  ·  "progreso de la descarga"
-    Cancelar la descarga — Detiene la descarga en curso.
+    Cancelar la descarga — Detiene las descargas en curso (los espacios de DESCARGAR MÚSICA).
         "cancela la descarga"  ·  "detén la descarga"  ·  "para la descarga"
 
   VOLUMEN
@@ -257,6 +552,9 @@ LISTA DE COMANDOS DISPONIBLES
         "baja el volumen"  ·  "menos volumen"  ·  "baja la música"
     Volumen exacto — Pone el volumen en el porcentaje que diga.
         "volumen al 40"  ·  "ajusta el volumen a 60"  ·  "pon el volumen al 30"
+        "pon el volumen al quince por ciento"  ·  "volumen al 33 %"  ·  "pon el volumen al máximo"
+        Cualquier número del 0 al 100, dicho en cifras o en palabras. Tras "pon el volumen", basta con decir
+        el número ("quince") y, después de "sube el volumen", "ahora al 40" lo fija.
     Silenciar — Silencia la salida de audio.
         "silencia"  ·  "pon el silencio"  ·  "mutea"
     Quitar el silencio — Vuelve a dar sonido.
@@ -267,7 +565,7 @@ LISTA DE COMANDOS DISPONIBLES
         "borra sol"  ·  "elimina la canción sol"  ·  "borra la canción sol"
     Ver la papelera — Lista lo que hay en la papelera.
         "qué hay en la papelera"  ·  "lista la papelera"  ·  "muestra la papelera"
-    Vaciar la papelera — Se vacía sola a los 30 días.
+    Vaciar la papelera — Pide confirmación. Nunca se vacía sola.
         "vacía la papelera"  ·  "limpia la papelera"  ·  "vacía la papelera ahora"
     Revisar la biblioteca — Busca problemas en la biblioteca.
         "revisa la biblioteca"  ·  "revisa mi biblioteca"  ·  "examina la biblioteca"
@@ -299,6 +597,19 @@ LISTA DE COMANDOS DISPONIBLES
         "vacía la cuarentena"  ·  "borra la cuarentena"  ·  "elimina la cuarentena"
     Plan de eliminación — Dice qué se borrará y cuándo.
         "plan de eliminación"  ·  "plan de borrado"  ·  "plan de eliminación de canciones"
+    Ordenar los nombres — Los deja como Artista - Canción, sin paréntesis: se quita lo que va entre paréntesis (salvo la versión,
+    como «Remix» o «En vivo», y el «ft.» del invitado), sin marcas de copia («- copia», «(2)») y no pasan de 70 caracteres. El supervisor también lo hace solo.
+        "ordena los nombres de las canciones"  ·  "estandariza los nombres de mi música"
+    Deshacer los nombres — Devuelve los de antes y ya no los cambia.
+        "deshaz los nombres de las canciones"
+    Rescatar canciones — Convierte a MP3 y devuelve las que solo quedan en la cuarentena.
+        "rescata mis canciones"  ·  "devuélveme mis canciones"
+    Me gusta — Marca la canción que suena, o la que nombre. Suena más.
+        "me gusta esta canción"  ·  "me encanta este tema"  ·  "me gusta la canción sol"
+    No me gusta — Suena mucho menos.
+        "no me gusta esta canción"  ·  "ya no me gusta esta canción"
+    Quitar la marca — "quita el me gusta"
+    Las que le gustan — "qué canciones me gustan"  ·  "pon las canciones que me gustan"
     Pausar el supervisor — Detiene el vigilante de la biblioteca.
         "pausa el supervisor"  ·  "detén el supervisor"  ·  "pausa el supervisor de la biblioteca"
     Reanudar el supervisor — Lo vuelve a activar.
@@ -317,12 +628,56 @@ LISTA DE COMANDOS DISPONIBLES
         "qué alarmas tengo"  ·  "lista mis alarmas"  ·  "cuántas alarmas tengo"
     Quitar una alarma — Cancela la alarma.
         "quita la alarma"  ·  "cancela la alarma"  ·  "borra la alarma"
+        "mejor a las 7" cambia la última alarma; "cancélala" quita la última.
+    Despertador — Tiene una HORA HABITUAL (05:30 por defecto, configuracion.py: DESPERTADOR_HORA) que suena todos
+        los días. El timbre tiene ritmo y empieza suave. Al compás del timbre MILLER dice: «Buenos días, señor»; el
+        timbre suena otro poco; una frase de ánimo (una sola frase, distinta cada día) mientras el timbre se apaga;
+        la hora y la fecha; y una noticia. Al sonar también repasa la bitácora de la noche.
+        Una HORA ESTABLECIDA es la de un día concreto: ese día sustituye a la habitual y los demás días sigue la habitual.
+        Poner una hora para mañana: "miller mañana despiértame a las 6"  ·  "despiértame mañana a las 6"  ·  "despiértame a las 7 de la mañana"
+        Cambiar la hora habitual: "cambia la hora habitual a las 6"  ·  "pon el despertador a las 7 todos los días"
+        Cambiar la hora establecida: "cambia el despertador a las 7" (si hay una hora establecida, cambia esa; si no,
+            cambia la habitual)  ·  "mejor a las 7" cambia la última
+        Cancelar la hora establecida: "cancela el despertador"  ·  "cancela el despertador de mañana" (ese día vuelve
+            a la hora habitual; la habitual no se toca)
+        Quitar el despertador de todos los días: "quita el despertador de todos los días" (no vuelve al reiniciar)
+        Ver: "qué despertador tengo"  ·  "qué alarmas tengo"
+    Sonido de la alarma — Un compás con ritmo («ti-ti-ti-TAA … ti-ti-TAAA», 2 s) que se repite unos 8 segundos
+        (configuracion.py: ALARMA_DURACION_S); nunca más bajo que el volumen de MILLER ni que ALARMA_VOLUMEN_MINIMO.
     Calculadora — Suma, resta, multiplicación, división, potencias, porcentajes y paréntesis.
         "cuánto es 25 por 4 más 10"  ·  "cuánto es 8 más 7"  ·  "calcula 9 entre 3"
-    Noticias — Últimas noticias; sin internet lee las 3 guardadas.
-        "noticias"  ·  "dime los titulares"  ·  "qué noticias hay"
-    Rutina matutina — Saludo, hora, clima y titular del día.
-        "rutina matutina"  ·  "dame la rutina de la mañana"  ·  "dame mi rutina"
+    Noticias — DOS noticias DE HOY, y cada vez que las pide, otras dos: recuerda las que ya le contó (también tras
+    cerrar MILLER) y no repite la misma noticia contada por otro periódico. Las busca en Google Noticias (portada de
+    Colombia y lo publicado en las últimas 24 h). Cuando ya le contó todas, lo dice. Sin internet, usa las de hoy guardadas.
+        "noticias"  ·  "dime las noticias"  ·  "otras noticias"  ·  "más noticias"  ·  "qué noticias hay"
+    Informe de la mañana — Ya no es una orden de voz: lo da el despertador al sonar (buenos días, ánimo, hora
+        y fecha, noticia). Las partes sueltas siguen: «qué hora es», «dime las noticias», «qué clima hace».
+
+  LA NOCHE: SUEÑO, ESTUDIO Y BITÁCORA
+    Si se queda dormido — De noche (21:00 a 05:00), tras 30 minutos sin señales suyas y con música sonando,
+        MILLER pregunta en voz baja «¿Sigue despierto, señor?». Si no contesta, pregunta otra vez avisando, y luego
+        baja la música poco a poco durante 8 minutos hasta pausarla. El volumen queda como estaba para la próxima
+        vez. Sin música no pregunta (para no despertarle): tras 45 minutos sin señales le da por dormido.
+        Responder sin decir «Miller» vale: "sí" · "sigo despierto" · "aquí estoy" (sigue la música)
+        "no" · "ya me voy a dormir" · "buenas noches" · "apágala" (empieza a bajar la música).
+        Son señales suyas: una orden, una respuesta, una tecla o un clic en la ventana. Lo que el micrófono oiga sin
+        ir dirigido a MILLER (la letra de una canción, la televisión) no cuenta.
+    Irse a dormir — Baja la música poco a poco sin preguntar.
+        "miller me voy a dormir"  ·  "ya me voy a acostar"  ·  "activa el modo noche"
+    Estudio de la noche — Dormido usted, MILLER estudia unos 10 minutos lo que aprendió en el día: las órdenes,
+        lo que no entendió (lo vuelve a pensar con lo que sabe), sus fallos, los recuerdos nuevos y con qué se
+        relacionan, la música, los hábitos y sus creencias. Solo su propio conocimiento, nunca código. Luego escribe
+        la bitácora y queda en reposo: no pide la palabra hasta que usted vuelva.
+    Bitácora — Es interna de MILLER: no tiene órdenes de voz ni se muestra. Se escribe sola solo de noche: a las
+        04:30 (configuracion.py: BITACORA_HORA), antes de que acabe la noche, esté usted dormido o despierto; también
+        cuando usted se duerme y al cerrar MILLER de noche. Se guarda firmada en datos/bitacora.json (30 días).
+        Sirve para repasar al día siguiente. Los recuerdos nuevos que se relacionan con otros pasan a la memoria de
+        largo plazo y no se olvidan con el tiempo.
+    Repaso de la mañana — Al empezar el día (al sonar el despertador o con su primera orden después de las 5:00)
+        repasa su bitácora de ayer en silencio y ajusta lo que aprendió (las frases que por fin entendió, si la orden
+        no borra, cierra ni abre nada; y refuerza los recuerdos que se relacionan). Nunca borra nada.
+    Ajustes en configuracion.py: VIGILIA_NOCTURNA_ACTIVA, NOCHE_DESDE, NOCHE_HASTA, BITACORA_HORA, SUENO_SIN_SENALES_MIN,
+        SUENO_SIN_MUSICA_MIN, SUENO_PREGUNTAS, SUENO_ESPERA_RESPUESTA_S, SUENO_BAJADA_MIN, ESTUDIO_NOCTURNO_MIN.
 
   NAVEGADOR, PROGRAMAS Y ARCHIVOS
     Buscar en el navegador — Busca en el navegador predeterminado.
@@ -366,11 +721,23 @@ LISTA DE COMANDOS DISPONIBLES
   INTERNET Y MEMORIA
     Preguntar a internet — Responde y guarda la respuesta para contestar después sin conexión.
         "busca en internet la altura del Everest"  ·  "investiga qué es la fotosíntesis"  ·  "pregunta a internet qué es un agujero negro"
+        Si no puede responder, dice el motivo: Wikipedia le ha limitado las consultas por un rato, el buscador lo ha
+        bloqueado por ahora, o no pudo leer la respuesta. Ya no dice «consulta abortada».
     Recordar algo — Guarda un recuerdo.
         "recuerda que mi color favorito es azul"  ·  "guarda que mi cita es el jueves"  ·  "anota que mañana tengo reunión"
-    Consultar recuerdos — Dice lo que recuerda, o lo que recuerda de un tema.
-        "qué recuerdas"  ·  "recuerdas algo de la playa"  ·  "dime lo que recuerdas"
-    Resumen de lo aprendido — Resumen de hábitos y uso.
+    Consultar recuerdos — Dice lo que recuerda (lo que usted le contó y lo que vivieron juntos), o lo de un tema.
+        "qué recuerdas"  ·  "qué recuerdas de Queen"  ·  "te acuerdas del viaje"  ·  "recuerdas algo de la playa"
+    De qué hablábamos — "de qué estábamos hablando"  ·  "háblame más de eso"  ·  "y de eso qué recuerdas"
+        (también tras limpiar el chat: lo recuerda el resumen)
+    Resumen de la conversación — "resume la conversación"  ·  "de qué hemos hablado"  ·  "resumen de lo hablado"
+    Contexto que queda — "cuánto contexto queda"  ·  "cómo va el contexto"  ·  "capacidad del chat" (o un clic en la barrita)
+    Gustos de MILLER — "te gusta esta canción"  ·  "te gusta la canción Amorfoda"  ·  "qué te parece la canción One"
+        ·  "qué música te gusta" (lo que más le gusta de su biblioteca y cómo le gusta la música)
+        ·  "qué música no te gusta"  ·  "cuál es la canción que menos te gusta"
+    Resumen de lo aprendido — Resumen de hábitos y uso, y de la música: con cuántas escuchas se entrenó la red del
+    reproductor, cuántas canciones le gustan y cuántas no, su artista preferido y su favorita; qué porcentaje acierta al
+    adivinar si una canción le gustará, de cuántas canciones conoce el sonido, si prefiere otra música según la hora y
+    cuántos pasos de una canción a otra ha aprendido.
         "qué has aprendido"  ·  "qué has aprendido de mí"  ·  "resumen de lo que has aprendido"
 
   MEMORIA A CORTO Y LARGO PLAZO
@@ -385,11 +752,23 @@ LISTA DE COMANDOS DISPONIBLES
     idéntico (90 % o más) a otro recuerdo que se conserva. Con el disco al límite, MILLER no guarda
     recuerdos nuevos hasta que quede margen y no descarga canciones.
     Avisos del disco — MILLER avisa una vez cuando el disco pasa a poco espacio, a crítico y cuando vuelve.
-        "cuánto espacio queda"  ·  "estado de acceso"
+        "cuánto espacio queda"  ·  "cuánto espacio libre tengo"  ·  "cómo va el disco"
+    Previsión del disco — A qué ritmo se llena y cuántos días le quedan hasta el límite (ver PREVISIÓN DEL EQUIPO).
+        "cuándo se llena el disco"  ·  "a qué ritmo se llena el disco"  ·  "previsión del equipo"
     Lo muy usado aguanta más que lo poco usado.
         "plan de olvido"  ·  "ejecuta el plan de olvido"
-    Comandos — Muestra en la TERMINAL todos los comandos, agrupados por versión (la que tiene puesta primero).
-        En voz solo dice «comandos disponibles en terminal».
+    MANTENIMIENTO DIARIO (solo, una vez al día: de madrugada mientras usted duerme, tras la bitácora, o al arrancar si
+    ese día no se hizo; en segundo plano, utilidades/mantenimiento.py):
+      · el plan de olvido, aunque MILLER lleve días encendido (antes solo al arrancar);
+      · olvida las respuestas de internet de más de 30 días (precios, resultados y noticias cambian);
+      · el historial de lo ya borrado o restaurado de la cuarentena deja de crecer (60 días, 100 entradas como mucho).
+        Lo que está en la papelera o en cuarentena NO se toca: eso solo se borra con su confirmación;
+      · borra las copias ecualizadas que no han sonado en 45 días (son copias: la canción sigue en audios/), los
+        temporales a medias y los «no encontré carátula» de más de 14 días (para volver a intentarlo);
+      · borra copias aisladas y archivos retirados de más de 30 días.
+      Lo que hizo queda en datos/mantenimiento.json y en la consola: «[MANTENIMIENTO] …».
+    Comandos — Muestra en el CHAT todos los comandos, en una sola lista.
+        En voz solo dice «Los comandos están en el chat».
         "comandos"  ·  "qué comandos tengo"  ·  "lista de comandos"
     Conexiones — Cuántos recuerdos se relacionan entre sí (comparten palabras con sentido) y qué recuerdos
     se relacionan con un tema. MILLER cuenta con permiso cuando encuentra 3 conexiones nuevas o más.
@@ -422,6 +801,9 @@ LISTA DE COMANDOS DISPONIBLES
   BATERÍA
     Batería — Porcentaje y cuánto queda; avisa si queda poca. En un PC de escritorio dice que no tiene batería.
         "batería"  ·  "nivel de la batería"  ·  "cuánta batería queda"
+    Salud de la batería — Cuánto conserva de su capacidad original, sus ciclos y cuándo estará gastada (menos del
+    70 %). En Linux lo lee de /sys; en Windows, de WMI. Si el equipo no lo dice, lo dice.
+        "cómo está la salud de la batería"  ·  "la batería está gastada"  ·  "desgaste de la batería"
 
   ECUALIZADOR INTELIGENTE (necesita ffmpeg en modelos/)
     Ecualizador automático — Mide graves, medios y agudos de cada canción y la equilibra. Es el modo por defecto.
@@ -445,75 +827,64 @@ LISTA DE COMANDOS DISPONIBLES
     nunca cambia sola: solo cambia cuando usted lo pide, con un fundido corto y cuando la copia
     está lista. Una canción nueva espera hasta 3 segundos su copia para empezar ya ecualizada.
 
-  MODOS, LLAVES Y ESPACIO
-    Las llaves puestas se recuerdan: al reabrir MILLER siguen puestas hasta que las retire. La llave en claro
-    nunca se guarda; se guarda solo qué casillas están puestas, firmado (datos\seguridad\llaves_puestas.json).
-    Hay tres niveles: FREE (sin llave, completo para el uso diario), NIÑOS (llave BOY) y PRO (llave PRO, el
-    desbloqueo total).
-    LLAVE 1 · NIÑOS (boy): es de código abierto y no se compra. Se pone en «ingresa clave boy» o con
-    «acceso <llave>», cuando quiera. Además, MILLER la puede encontrar sola en la cascada: caen fragmentos
-    de la llave (raros) y también fragmentos falsos de otras llaves. MILLER solo los mira cuando el orbe
-    está justo encima de la palabra. Cada fragmento bueno se guarda; con los tres, MILLER pide permiso para
-    hablar, dice que encontró la clave y, en ese mismo momento, la escribe en la TERMINAL.
-    Clave BOY (para «ingresa clave boy» o «acceso <llave>»): BOY-F9VF-XL84-8RDZ
-    LLAVE 2 · PRO: es secreta y de pago. Se pone en «ingresa clave pro» o con «acceso <llave>».
-    Cada llave tiene su tarjeta: escriba la llave y pulse ENVIAR o ENTER. Si es correcta, la tarjeta se pone verde («✓ PUESTA») y ya no pide nada: el registro es único,
-    una vez en cada sesión de MILLER. Si no lo es, la tarjeta destella en rojo y la casilla queda vacía.
-    Las respuestas de los botones y de las llaves salen en la TERMINAL, nunca en la ventana MILLER.
-    La TERMINAL recuerda las órdenes usadas: con las flechas ↑ y ↓ recorre las anteriores y las siguientes
-    (sobrevive a reiniciar MILLER). Las órdenes con una llave nunca se guardan.
-    Órdenes de la TERMINAL (se escriben en la casilla, sin pedir nada a MILLER):
-        "limpiar terminal"  ·  "borra la pantalla"  ·  "vacía la consola"
-        Borra el texto de la TERMINAL y también la conversación reciente (lo de hace unos minutos
-        deja de contar). La memoria a largo plazo no se borra.
-    También puede escribirla en la TERMINAL, así: "acceso <llave>". Por voz no se aceptan.
-    Con una llave puesta, MILLER usa las funciones de su plan. Con las dos
-    puestas manda PRO. "Pon modo free" retira todas. El supervisor de la biblioteca solo
-    trabaja en modo PRO: al retirar la llave PRO se detiene y al ponerla arranca.
-    La barra de espacio muestra lo que ocupa MILLER (asistente más archivos) frente al tope total del modo
-    que manda. MILLER mide el disco al abrir la página MILLER y después cada 5 segundos mientras esa página
-    esté abierta. Con la página abierta, al poner o quitar una llave el tope cambia en menos de un segundo;
-    lo ocupado cambia en la medición siguiente. Debajo de la barra aparece cuánto queda libre en el plan.
-    El total del disco ya no se muestra: solo cuenta el plan de la llave que manda.
+  DISCO Y ESPACIO
+    Las respuestas de los botones salen en el CHAT, nunca en la ventana MILLER.
+    El CHAT recuerda las órdenes escritas: con las flechas ↑ y ↓ recorre las anteriores y las siguientes
+    (sobrevive a reiniciar MILLER).
+    Órdenes del CHAT (se escriben en la caja, sin pedir nada a MILLER):
+        "limpia el chat"  ·  "borra la conversación"  ·  "borra la pantalla"  ·  "limpiar terminal" (nombre antiguo)
+        Vacía el chat y COMPACTA la conversación: queda un resumen y los últimos mensajes, para seguir con continuidad
+        (también con el botón LIMPIAR CHAT o diciendo «sí» cuando MILLER lo ofrece). La memoria a largo plazo no se borra.
+        "olvida la conversación"  ·  "empecemos de cero"  ·  "borra el contexto"
+        Vacía el chat y olvida también el resumen: la conversación empieza de cero.
+    Junto a la fecha está el icono del agente (el robot): verde mientras el supervisor revisa, corrige, borra o pasa canciones
+    (mueve los ojos); gris en reposo, en pausa o apagado. El supervisor revisa la biblioteca cada 5 minutos y, si hay cambios, en cuanto las canciones nuevas
+    están estables (sin esperar al periodo). Al
+    pulsarlo revisa la biblioteca ahora y el CHAT dice qué hizo. Según lo que encuentra:
+      otro formato -> lo convierte a MP3;  extensión equivocada -> la corrige;  dañada -> salva lo que aún suena, y si no
+      puede la aparta y le propone descargarla otra vez;  repetida exacta o «copia» de una que ya está (misma duración) -> la aparta a cuarentena;  nombre largo o con (Video Oficial),
+      [códigos]… -> Artista - Canción. No toca la que suena, ni un nombre que usted puso, ni inventa artistas.
+    PAPELERA (en ENTORNO) tiene cuatro secciones y cada cosa sale en una sola: BORRADOS (lo que usted mandó y no tiene
+    problemas), DUPLICADOS (ya hay otra copia igual), DAÑADOS (no se abren bien o tienen un formato que no se reproduce) y
+    RIESGO (única copia, o lo que usted mandó y le quedan tres días o menos). Arriba, VACIAR TODO borra BORRADOS, DUPLICADOS y
+    DAÑADOS; RIESGO se vacía aparte con su propio botón. Cada sección tiene VACIAR ESTA SECCIÓN y DEVOLVER TODO. El supervisor
+    cuida también lo que usted borra, sean canciones u otros archivos: lleva su plazo, mira si está dañado y si queda otra
+    copia igual. Borrar siempre pregunta antes y dice cuántos son la única copia.
+    De voz: «qué hay en la papelera» cuenta por sección; «vacía la papelera» vacía todo menos RIESGO; «vacía los duplicados»,
+    «vacía los dañados», «vacía lo borrado» o «vacía el riesgo» vacían solo esa sección. Siempre confirma antes.
+    El supervisor de la biblioteca trabaja siempre: se puede pausar y reanudar con su orden de voz.
+    La barra de espacio muestra lo que ocupa MILLER (asistente más archivos) frente al tope de cuota.
+    MILLER mide el disco al abrir la página PERFIL y después cada 5 segundos mientras esa página
+    esté abierta. Debajo de la barra aparece cuánto queda libre en el disco.
 
     BARRA DEL REPRODUCTOR: abajo de la ventana MILLER, en todas sus páginas, va la canción que suena, su tiempo
     (transcurrido / total), el volumen y una barra de progreso. Una sola fila de botones compactos: <<, Pausa
     (dice Seguir si está pausada o Play si no suena nada), >>, Parar, Vol-, Vol+, Aleat., Repetir (se enciende
     en verde cuando está activo) y Mudo (o Reactivar). Cada botón hace lo mismo que su orden de voz (Repetir es
-    «repite la canción») y su respuesta sale solo en la terminal, como «MILLER: ...»; la barra no escribe texto
+    «repite la canción») y su respuesta sale solo en el chat, como «MILLER: ...»; la barra no escribe texto
     propio. La duración la mide ffmpeg en segundo plano la primera vez que suena cada canción; hasta entonces
     aparece sin el total. Los botones no esperan al audio.
-    PURGAR es un reestablecimiento de fábrica: además olvida el historial de órdenes de la terminal
-    (datos\terminal_historial.json) y las llaves puestas; al reabrir MILLER hay que volver a ponerlas, una sola vez.
-    PURGAR (dos pulsaciones en 6 segundos) hace que MILLER se despida en voz alta, funda la música hasta el
-    silencio y solo después cierre la ventana; al cerrarse, borra recuerdos, aprendizaje y cachés: memoria, memoria musical, nombre del asistente,
-    emociones, equilibrio, iniciativa, movimiento, índice de aplicaciones, estado e informe del supervisor,
-    caché del ecualizador y caché de Python. No borra canciones ni papelera, modelos, alarmas, ecualizador,
-    código, registro del supervisor ni datos\seguridad.
-    Para empezar de nuevo, vuelva a abrir MILLER.
-    SELLAR guarda la huella de los archivos .py. Solo con llave PRO. Se pulsa el botón o se dice en voz alta
-    («sella el código»); la respuesta sale en la TERMINAL.
-    Tras 5 llaves erróneas seguidas, el acceso se bloquea 15 minutos, aunque se reinicie el programa.
-    Qué desbloquea cada modo:
-      FREE — lo cotidiano: música (reproducir, pausar, siguiente, cola, volumen), hora, batería, saludo,
-        preguntas generales, ecualizador, ventanas (minimizar, maximizar, pantalla completa), alarmas,
-        noticias, cálculos, emociones y personalidad, cambio de voz, canción favorita, rutina matutina,
-        música del día, guardar y consultar recuerdos, y estado de la biblioteca.
-      NIÑOS (boy) — todo lo de FREE, más: enseñar sinónimos y órdenes, ver y olvidar lo aprendido
-        (sinónimos, órdenes y nombres), resumen de aprendizaje, memoria a corto y largo plazo, plan de
-        olvido, internet (buscar y preguntar), navegador, abrir y cerrar archivos y programas, carpetas,
-        estado del sistema, listados de la biblioteca (dañados, duplicados, no compatibles, cuarentena,
-        adulterados), papelera y cuarentena (ver, vaciar, restaurar), borrar una canción, pruebas de
-        módulos, seguridad, pausar la iniciativa y novedades.
-      PRO — todo lo anterior, más lo más importante: varios comandos en una sola frase, el supervisor de
-        la biblioteca (pausar, reanudar, estado), revisar, reparar y limpiar la biblioteca (con su
-        confirmación y plan de eliminación), descargas de música y sellado del código.
-    Consultar: "en qué modo estoy" o "cuánto espacio tengo". La ventana MILLER muestra lo consumido (barra) y el disco libre y total.
+    PURGAR es un reestablecimiento de fábrica: además olvida el historial de órdenes del chat
+    (datos\terminal_historial.json, el historial del chat).
+    PURGAR abre un panel con casillas: recuerdos, gustos musicales, carácter, nombre, historial de la ventana y cachés, con
+    lo que ocupa cada una. Al aceptar, MILLER se despide, funde la música, se cierra, guarda una copia en
+    datos\respaldos_purga (30 días) y borra lo marcado. Si no puede guardar la copia, no borra nada. «RECUPERAR LO DE LA ÚLTIMA PURGA»,
+    en el mismo panel, lo deja como estaba. No borra canciones ni papelera, modelos, alarmas, ecualizador, código,
+    registro del supervisor ni datos\seguridad.
+    SELLAR guarda la huella de los archivos .py. Se pulsa el botón o se dice en voz alta
+    («sella el código»). El botón enseña antes qué archivos cambiaron desde el último sello; la respuesta sale en el CHAT.
+    Todo está disponible sin llaves: música (reproducir, pausar, siguiente, cola, volumen), hora, batería,
+      saludo, preguntas generales, ecualizador, ventanas, alarmas, noticias, cálculos, emociones y personalidad,
+      cambio de voz, canción favorita, informe de la mañana (lo da el despertador), música del día, recuerdos, aprendizaje, plan de olvido,
+      internet, navegador, archivos y programas, carpetas, estado del sistema, biblioteca (dañados, duplicados,
+      no compatibles, cuarentena, adulterados), papelera y cuarentena, pruebas de módulos, seguridad, varios
+      comandos en una sola frase, el supervisor de la biblioteca, revisar, reparar y limpiar la biblioteca (con su
+      confirmación y plan de eliminación) y descargas de música.
+    Consultar: "cuánto espacio queda". La ventana MILLER muestra lo consumido (barra) y el disco libre y total.
     Espacio que MILLER puede ocupar al crecer, en dos partes:
       ASISTENTE — código, modelos y memorias.      ARCHIVOS — canciones y lo que guarde para usted.
-      FREE: 1 GB + 1 GB.      NIÑOS: 2 GB + 8 GB.
-      PRO: hasta el 90 % del espacio libre del disco que haya en ese momento; 30 % para el asistente y
-      70 % para archivos.
+      Tope total: hasta el 90 % del espacio libre del disco que haya en ese momento; 30 % para el
+      asistente y 70 % para archivos.
     Siempre queda libre 1 GB de disco. Lo que ya existe no se borra por pasar un tope: solo se frena el crecimiento.
     La cuota se mira al descargar y al crear la caché del ecualizador.
 
@@ -522,7 +893,7 @@ LISTA DE COMANDOS DISPONIBLES
         "cambia de voz"  ·  "qué voz usas"  ·  "cambia la voz"
     Estado de la seguridad — Alertas e integridad de sus datos y de su código.
         "estado de la seguridad"  ·  "estado de seguridad"  ·  "informe de seguridad"
-    Sellar el código — Acepta los cambios del código (con llave PRO); avisará si alguno cambia sin que usted lo diga.
+    Sellar el código — Acepta los cambios del código; avisará si alguno cambia sin que usted lo diga.
         "sella el código"  ·  "sella tu código"  ·  "sellar el código"  ·  "sella el programa"
     Probar todos los módulos — Ejecuta las pruebas de test/.
         "probar todos los módulos"  ·  "prueba todos los módulos"  ·  "haz las pruebas de todos los módulos"
@@ -552,8 +923,8 @@ SEGURIDAD
   - Datos firmados: sus JSON (memoria, emociones, equilibrio, alarmas...) llevan una firma HMAC.
     Si alguien los altera, MILLER los aparta en datos\seguridad\sospechosos y usa la copia .bak.
   - Clave: datos\seguridad\clave.bin. No la comparta ni la borre: sin ella no se verifican las firmas.
-  - Código: "sella el código" (o el botón SELLAR de la ventana MILLER, con llave PRO) guarda la huella de sus archivos .py; si alguno cambia sin que usted
-    lo diga, MILLER lo avisa en cada arranque. La respuesta sale en la TERMINAL.
+  - Código: "sella el código" (o el botón SELLAR de la ventana MILLER) guarda la huella de sus archivos .py; si alguno cambia sin que usted
+    lo diga, MILLER lo avisa en cada arranque. La respuesta sale en el CHAT.
   - Biblioteca: borrar siempre pasa por la papelera (audios\cuarentena\papelera) y la limpieza
     pide confirmación.
   - Procesos: nunca cierra ni minimiza programas o ventanas del sistema (escritorio, barra de
@@ -568,11 +939,21 @@ CREAR MILLER.exe (en este PC, con Python 3.13)
   4. Las pruebas de test\ solo funcionan con Python.
 
 CARPETAS
-  audio/       reproductor, fundidos, atenuación y supervisor de la biblioteca
-  cerebro/     cerebro, comandos, memoria, emociones, iniciativa, necesidades y patrones
+  audio/       reproductor, fundidos, atenuación, supervisor de la biblioteca e ingreso (lo que se sube, revisado)
+  cerebro/     cada archivo, una responsabilidad:
+                 cerebro        coordina: decide qué hacer y a quién encargárselo
+                 entendimiento  de la frase a la orden
+                 memoria        lo que sabe, lo que aprende y sus hábitos
+                 yo             quién es: yo, cuerpo y la puerta (Ser) que usa el cerebro
+                 emociones, necesidades   lo que siente (los maneja yo)
+                 lenguaje       cómo lo dice, y la charla con un modelo local
+                 comandos       lo que hace en el equipo
+                 iniciativa     lo que propone por su cuenta
   voz/         escuchador, hablador, activador y conversación
-  interfaz/    ventana de la esencia y panel de interacción
-  utilidades/  sistema, internet, navegación, alarmas, calculadora, noticias, seguridad, entorno
+  interfaz/    cinco archivos: tema (colores y piezas comunes), esencia (ventana y rostro), panel (barra, PERFIL e
+               INSTALACIÓN), entorno (biblioteca y archivos) y musica (reproductor, cola y descargas)
+  utilidades/  sistema, internet, navegación, alarmas, calculadora, noticias, seguridad, entorno, formatos
+               (tipos de audio y FFmpeg), duracion y cadencia (que un clic no se repita)
   test/        pruebas ("Miller, probar todos los módulos")
   datos/       memoria, emociones, movimiento y equilibrio (firmados; alertas en datos/seguridad/alertas.log)
   audios/      su música; audios/cuarentena/ contiene la papelera y los apartados
@@ -580,10 +961,129 @@ CARPETAS
 
 Toda la configuración está en configuracion.py.
 
-ENTORNO · COLA, TERMINAL Y MENSAJES (novedades)
+ENTORNO · COLA, CHAT Y MENSAJES (novedades)
   - Botón COLA (fijo arriba, en la biblioteca musical; activo mientras haya canciones en cola): muestra la cola en orden. ▲ y ▼ cambian una canción
     de puesto, ▶ la pone a sonar ahora y ✕ la quita. VACIAR COLA borra toda la cola. Son las mismas órdenes
-    que por voz; su respuesta sale en la TERMINAL.
-  - Los mensajes de ENTORNO (al abrir, copiar, pegar, renombrar o borrar) salen en la TERMINAL,
+    que por voz; su respuesta sale en el CHAT.
+  - Los mensajes de ENTORNO (al abrir, copiar, pegar, renombrar o borrar) salen en el CHAT,
     con «Afirmativo» o «Negativo» y «señor».
   - Un disco bloqueado muestra ⛔ en el árbol, en vez de la palabra «(bloqueado)».
+
+OÍDO (novedades)
+  - Si su nombre se oye como «miguel», «villa»…, MILLER vuelve a escuchar solo el comienzo para comprobar si lo llamó.
+  - Baja el ruido de la habitación (VOZ_FILTRO_RUIDO en configuracion.py). Ya no descarta frases por no parecerle una voz.
+  - datos/oido.log anota el volumen que llega del micrófono y por qué se descartó algo. No guarda lo que se dice,
+    solo la primera palabra.
+
+COMPRENSIÓN Y MENTE LOCAL (opcionales)
+  - Modelo de significado (135 MB, desde INSTALACIÓN): entiende mejor las órdenes dichas a su manera. Se queda en su equipo.
+  - Mente local: si instala Ollama con un modelo (por ejemplo qwen2.5:3b), MILLER conversa de lo que no son órdenes, desde su
+    yo. Todo queda en este equipo. Se apaga con MENTE_LOCAL = False en configuracion.py.
+
+LENGUAJE NATURAL
+  MILLER entiende también frases dichas como se hablan: «ponme algo de música», «dale play», «ya no quiero esta»,
+  «regresa la canción», «repite esta canción», «sube un poco el volumen», «bajale un poquito», «quita el sonido»,
+  «dime la hora por favor», «que suene más duro», «que se oiga menos», «reduce el sonido», «que horas son»,
+  «vuelve a sonar», «la próxima canción». Las muletillas («porfa», «por favor», «oye», «anda») se ignoran cuando hace falta. Esto
+  solo se usa si la frase no se entiende de la forma normal: lo que ya entendía no cambia. Las respuestas ya no se
+  repiten en orden: elige al azar y no repite las últimas que dijo.
+
+SIN INTERNET · 10 CAPACIDADES LOCALES (novedades)
+  Todo funciona en este equipo, sin internet, con sus propios datos. Siempre se pide con «Miller» al principio.
+  1. Listas de pendientes y compras: «miller anota en pendientes llamar al medico», «miller agrega leche a la lista
+     de compras», «miller que tengo pendiente», «miller que hay en la lista de compras», «miller marca hecho el
+     pendiente dos», «miller quita el pendiente tres». El número es la posición entre los que faltan por hacer.
+     Se guardan en datos/listas.json.
+  2. Control de gastos: «miller gaste 45 mil en almuerzo», «miller anota un gasto de 20 mil en gasolina»,
+     «miller cuanto he gastado esta semana», «miller borra el ultimo gasto». Se guardan en datos/gastos.json.
+  3. Buscar en sus documentos: «miller indexa mis documentos» y «miller busca en mis documentos el plan de viaje».
+     Solo lee las carpetas Documentos y Documents, y solo archivos de texto (.txt, .md, .rst, .csv, .log). Indexa
+     por tandas de unos 8 segundos para no congelar la voz; repítalo hasta que diga que terminó.
+  4. Resumir un documento: «miller resume el archivo plan de viaje». Saca sus frases más representativas, en su orden.
+  5. Exportar la conversación: «miller exporta la conversacion» o «miller guarda la conversacion en un archivo».
+     Se guarda como .md en datos/exportaciones.
+  6. Contraseñas: «miller genera una contrasena de 20 caracteres». La contraseña va SOLO al portapapeles de Windows
+     (con el comando clip). MILLER no la dice en voz alta, no la escribe en el chat y no la guarda.
+  7. Modo concentración: «miller modo concentracion de 50 minutos» o «miller pon un pomodoro» (25 minutos por
+     defecto). Pone una alarma para avisarle al terminar y le sugiere descansar cinco minutos.
+  8. Días a una fecha: «miller cuantos dias faltan para navidad», «miller cuantos dias pasaron desde el 1 de enero».
+  9. Música escuchada: «miller cuanto he escuchado hoy», «miller que canciones escuche hoy», «miller cuales son mis
+     artistas mas escuchados». Usa el registro local del reproductor.
+  10. Resumen del día: «miller como va mi dia» o «miller resumen de mi dia». Junta los pendientes sin hacer, lo que
+     ha gastado hoy y la música escuchada hoy.
+  Si el portapapeles no está disponible (por ejemplo, fuera de Windows), MILLER lo dice y no muestra la contraseña.
+
+ADIVINANZAS QUE ESPERAN SU RESPUESTA (novedades)
+  «Miller, cuéntame una adivinanza», «juguemos a las adivinanzas», «hazme un acertijo»: MILLER hace la pregunta, NO dice
+  la respuesta y espera. No hace falta decir «Miller» para contestar.
+  - Si acierta: le felicita (distinto si acertó a la primera o con pista) y pregunta «¿Otra?». Sí u «otra» → otra; no → listo.
+  - Si falla: le dice que no y le deja seguir. Al tercer fallo pregunta si se rinde o quiere otra oportunidad.
+  - Las oportunidades NO son infinitas: como mucho 2 más, de 2 intentos cada una (7 intentos en total). MILLER avisa
+    cuando es la última y, al acabarse, dice la respuesta una sola vez y la partida termina.
+  - La respuesta se dice UNA vez: si repite «me rindo» (o MILLER oye su propio eco), contesta «Ya se la dije».
+  - Si se queda callado: pregunta «¿Se rinde, señor, o quiere otra oportunidad?». Si vuelve a callar, le dice la respuesta.
+  - «Me rindo», «no sé», «dímela»: le da la respuesta. «Dame una pista»: le da una pista. «Otra oportunidad», «otra vez»,
+    «déjame pensar»: le repite la pregunta y sigue esperando.
+  - Entiende la respuesta aunque se oiga un poco mal («peinee», «escaleras»).
+  - Si en vez de contestar da una orden («pon música», «qué hora es»), deja el juego y cumple la orden.
+  - Los chistes normales ya no sueltan adivinanzas con la respuesta incluida.
+
+RESOLVER PROBLEMAS (sin internet; explica el paso)
+  «Miller, resuelve 2x + 3 = 11», «dos equis más tres igual a once», «despeja x en 5x - 2 = 3x + 8»
+  «Miller, si 3 kilos cuestan 12 mil, cuánto cuestan 5 kilos» (regla de tres; también inversa: obreros y días)
+  «Miller, cuántos metros son 3 kilómetros», «convierte 100 fahrenheit a celsius», «cuántos megas son 2 gigas»,
+  «pasa 70 kilos a libras» (longitud, masa, volumen, tiempo, datos, velocidad y temperatura)
+  «Miller, qué porcentaje es 30 de 120», «descuento del 20 por ciento a 50 mil», «súmale el 19 por ciento a 100 mil»,
+  «100 mil con IVA», «promedio de 4, 8 y 9». Las cuentas sueltas («cuánto es 2 más 2») siguen en la calculadora.
+
+SISTEMA OPERATIVO E IDIOMA
+  «Miller, qué sistema operativo tengo», «estoy en Windows o Linux»: dice el sistema (Windows, Ubuntu…, macOS), los bits
+  y, en Linux, si el escritorio es Wayland o X11. utilidades/plataforma.py es el único sitio que mira el sistema: el
+  portapapeles, abrir archivos, ffmpeg y las ventanas ocultas de Windows salen de ahí.
+  La contraseña ahora también se copia en Linux (wl-copy, xclip o xsel) y en macOS (pbcopy). Si falta el programa,
+  MILLER dice cuál instalar (por ejemplo: sudo apt install xclip).
+  «Miller, en qué idioma te hablo», «qué idioma es je voudrais un café»: reconoce español, inglés, portugués, francés e
+  italiano. Escrito en inglés entiende lo más habitual: play music, next song, previous song, pause, stop, volume up,
+  volume down, set the volume to 40, mute, what time is it, tell me a joke, tell me a riddle, open…, close…
+  Otra frase clara en otro idioma recibe un aviso de que MILLER entiende mejor el español.
+
+
+DESCARGAS: CANCELAR Y CORTES DE INTERNET (novedades)
+  - CANCELAR deja el espacio libre y limpio al momento (ya no queda el aviso «Cancelada»). Si había canciones en
+    cola, la siguiente ocupa ese espacio. Cancelar no cuenta como un fallo.
+  - Si se corta internet a mitad de una descarga, NO es un fallo: el espacio muestra «Sin conexión · esperando», MILLER
+    avisa en la TERMINAL y, en cuanto vuelve la conexión, sigue la descarga donde iba. Solo si internet no vuelve en 10
+    minutos (DESCARGA_ESPERA_RED_S en configuracion.py) queda fallida, con REINTENTAR.
+  - «Miller, cómo va la descarga» dice si está esperando a que vuelva internet. CANCELAR también funciona mientras espera.
+
+OÍDO CON MÚSICA ALTA (novedades)
+  - MILLER ya no toma por voz la música de un altavoz lejano. Mide dos cosas: si suena música seguida (sin los huecos
+    que tiene la voz entre sílabas y palabras) y, mientras suena, si lo que oye SOBRESALE del fondo musical. Usted,
+    cerca del micrófono, sobresale; el altavoz lejano llega siempre al mismo nivel y se descarta.
+  - Con música, una frase con el ritmo seguido de un estribillo tampoco cuenta, y una orden mal oída ya no se acepta
+    «por parecerse a una orden» (hace falta oírla con al menos un 60 % de seguridad).
+  - Si le habla desde lejos por encima de la música, diga su nombre claro: «Miller, …» bien oído sí se atiende.
+  - Saber que su propio reproductor está sonando le ayuda a reconocer antes la música.
+  - Ajustes en configuracion.py: VOZ_DISTINGUIR_MUSICA (True) y VOZ_MUSICA_MARGEN (1.8: cuánto más fuerte que la música
+    debe llegar su voz; súbalo si aún se cuela música, bájelo si le cuesta que le oiga con música).
+  - datos/oido.log anota «descartado con música» y el motivo, sin guardar lo que se dijo.
+
+RENDIMIENTO
+  - El oído mide el volumen y cambia la frecuencia del micrófono con numpy: unas 14 veces más rápido por bloque.
+  - Las expresiones de las órdenes se preparan bajo la pantalla de carga: la primera orden ya no tarda más que las demás.
+  - FFmpeg se comprueba una sola vez por sesión (antes lo hacían por separado el reproductor, el supervisor y ENTORNO).
+  - El vocabulario del corrector de palabras se arma solo cuando hace falta: el cerebro arranca en un tercio del tiempo.
+
+SEGURIDAD (Linux y macOS)
+  - La clave de firmas y sus datos privados (memoria, gastos, listas, conversación) solo los puede leer su usuario;
+    al arrancar se cierran también los que se crearon antes con permisos abiertos.
+  - Al guardar, un enlace simbólico puesto en lugar de un archivo de MILLER no se sigue.
+  - Si la clave de firmas se daña, se aparta (no se pierde) y queda un aviso en datos/seguridad/alertas.log.
+  - No se abren scripts (.sh), lanzadores (.desktop), AppImage, instaladores (.deb, .rpm) ni programas con permiso de
+    ejecución, aunque no tengan extensión. Una canción con ese permiso (memorias FAT o NTFS) sí se abre.
+
+ANIMACIONES ENTRE VENTANAS
+  - PERFIL y ENTORNO entran deslizándose sobre la esencia y salen hacia la derecha al cerrarlas.
+  - Al pasar de PERFIL a ENTORNO, y entre Chat, Biblioteca, Descargar y Papelera, un velo con un filo verde se retira y
+    descubre la vista nueva. Duran 0,22 s y cada una corta la anterior si cambia rápido.
+  - configuracion.py: INTERFAZ_ANIMACIONES (True / False) e INTERFAZ_TRANSICION_MS (220).

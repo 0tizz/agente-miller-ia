@@ -7,9 +7,11 @@ import subprocess
 import sys
 import threading
 import time
-import unicodedata
 from datetime import datetime
 from pathlib import Path
+
+from utilidades.texto import limpio as _normalizar
+from utilidades import plataforma
 try:
     from configuracion import RUTA_BASE as RAIZ          # funciona también en el .exe
 except Exception:
@@ -42,10 +44,6 @@ ALIAS = {
     "internet": "internet", "busqueda": "internet", "red": "internet",
 }
 
-def _normalizar(texto):
-    texto = unicodedata.normalize("NFD", str(texto or "").lower())
-    texto = "".join(c for c in texto if unicodedata.category(c) != "Mn")
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", texto)).strip()
 
 class ProbadorModulos:
     TIMEOUT = 120          # segundos por prueba automática
@@ -153,7 +151,7 @@ class ProbadorModulos:
         env["MILLER_DIR_SEGURIDAD"] = os.path.join(tempfile.gettempdir(), "miller_pruebas_seguridad")
         return env
     def _abrir_en_ventana(self, nombre, ruta):
-        if os.name != "nt":
+        if not plataforma.ES_WINDOWS:
             return self._guardar({"nombre": nombre, "estado": "interactiva", "tipo": "interactiva",
                                   "detalle": f"ejecútala a mano: python {ruta.relative_to(RAIZ)}"})
         try:

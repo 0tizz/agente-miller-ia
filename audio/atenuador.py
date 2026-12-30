@@ -60,14 +60,22 @@ class AtenuadorVoz:
             if volumen <= 0:
                 return
             self._atenuado = self._transicion(volumen * self.factor, self.duracion_bajada)
-    def restaurar(self):
+    def restaurar(self, esperar=False):
+        """La música vuelve a su volumen. En segundo plano: MILLER vuelve a escuchar en cuanto termina de hablar (si
+        esperase el segundo de subida, una respuesta suya rápida —«sí»— se perdería con el eco que se descarta)."""
         with self._lock:
             self._profundidad = max(0, self._profundidad - 1)
             if self._profundidad or not self._atenuado:
                 return
             self._atenuado = False
-            if self._sonando():                 # vuelve al volumen ACTUAL (por si cambió mientras hablaba)
-                self._transicion(self._volumen_musica(), self.duracion_subida)
+            if not self._sonando():
+                return
+            objetivo = self._volumen_musica()    # vuelve al volumen ACTUAL (por si cambió mientras hablaba)
+        if esperar:
+            self._transicion(objetivo, self.duracion_subida)
+        else:
+            threading.Thread(target=self._transicion, args=(objetivo, self.duracion_subida), daemon=True,
+                             name="MILLER-Restaurar").start()
     def __enter__(self):
         self.atenuar()
         return self

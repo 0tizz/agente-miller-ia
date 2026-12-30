@@ -5,7 +5,6 @@ import os
 import shutil
 import subprocess
 import threading
-import time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -24,6 +23,8 @@ HISTORIAL = DATOS / "historial_descargas.json"
 for carpeta in (AUDIOS, DATOS):
     carpeta.mkdir(parents=True, exist_ok=True)
 logger = logging.getLogger("MILLER.DescargadorMusica")
+# Varios espacios de descarga escriben el mismo historial: un solo cerrojo para todos.
+_CERROJO_HISTORIAL = threading.RLock()
 if not logging.getLogger().handlers:
     logging.basicConfig(level=logging.INFO)
 
@@ -196,7 +197,7 @@ class DescargadorMusica:
             return []
     def _guardar_historial(self, registro):
         """Escritura atómica para reducir riesgo de perder el JSON."""
-        with self._bloqueo:
+        with _CERROJO_HISTORIAL:
             historial = self._leer_historial()
             historial.append(registro)
             historial = historial[-500:]
@@ -263,6 +264,23 @@ class DescargadorMusica:
                 texto = texto[len(prefijo):].strip()
                 break
         return texto.strip(" \t\r\n\"'")
+    _SENALES_RED = ("timed out", "timeout", "tiempo de espera", "getaddrinfo", "name or service not known",
+                    "temporary failure in name resolution", "name resolution", "connection refused", "connection reset",
+                    "connection aborted", "network is unreachable", "no route to host", "urlopen error", "remote end closed",
+                    "incompleteread", "incomplete read", "max retries exceeded", "connectionpool", "failed to establish",
+                    "unable to download webpage", "errno 11001", "errno 10054", "errno 10060", "errno 10065",
+                    "errno -2", "errno -3", "errno 101", "errno 104", "errno 110", "errno 113", "ssl: unexpected eof",
+                    "winerror 10054", "winerror 10060", "winerror 10065", "winerror 11001", "interrupción de una conexión",
+                    "eof occurred in violation")
+
+    @classmethod
+    def es_error_de_red(cls, error):
+        """¿Se cortó internet (y no es que la canción no exista o el disco esté lleno)?"""
+        if isinstance(error, (ConnectionError, TimeoutError)):
+            return True
+        texto = str(error or "").lower()
+        return any(senal in texto for senal in cls._SENALES_RED)
+
     @staticmethod
     def clasificar_error(error):
         texto = str(error or "").lower()
@@ -520,6 +538,8 @@ class DescargadorMusica:
             cancelada = self._cancelacion.is_set() or "cancelad" in str(error).lower()
             if cancelada:
                 codigo_error = "CANCELADA"
+            elif codigo_error is None and self.es_error_de_red(error):
+                codigo_error = "SIN_RED"                 # el gestor espera a que vuelva internet y sigue
             codigo_error = codigo_error or "ERROR_DESCARGA"
             self._ultima_error = {
                 "codigo": codigo_error,

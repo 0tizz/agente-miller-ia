@@ -4,14 +4,15 @@ import re
 import shutil
 import subprocess
 import time
-import unicodedata
 import webbrowser
 from pathlib import Path
 from urllib.parse import quote_plus
 
 from utilidades import seguridad
+from utilidades.texto import plano
+from utilidades import plataforma
 
-_SIN_VENTANA = 0x08000000 if os.name == "nt" else 0
+_SIN_VENTANA = plataforma.SIN_VENTANA
 _PF = os.environ.get("ProgramFiles", r"C:\Program Files")
 _PF86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
 _LOCAL = os.environ.get("LOCALAPPDATA", "")
@@ -40,12 +41,6 @@ MOTORES = {
     "duckduckgo": "https://duckduckgo.com/?q={}",
     "google": "https://www.google.com/search?q={}",
 }
-
-
-def plano(texto):
-    texto = unicodedata.normalize("NFD", str(texto or "").lower())
-    texto = "".join(c for c in texto if unicodedata.category(c) != "Mn")
-    return re.sub(r"\s+", " ", texto).strip()
 
 
 def detectar_navegador(texto):
@@ -100,7 +95,7 @@ def abrir(url, navegador=None, catalogo=None):
         if not ruta:
             return False, f"{nombre} no está instalado"
         try:
-            if ruta.lower().endswith(".lnk") and os.name == "nt":
+            if ruta.lower().endswith(".lnk") and plataforma.ES_WINDOWS:
                 os.startfile(ruta)                               # acceso directo: abre el navegador
                 time.sleep(1.5)
                 webbrowser.open_new_tab(url)
@@ -132,7 +127,7 @@ def raices_busqueda():
     raices = [casa / n for n in ("Desktop", "Escritorio", "Documents", "Documentos", "Downloads", "Descargas",
                                  "Music", "Música", "Pictures", "Imágenes", "Videos", "Vídeos", "OneDrive")]
     raices.append(casa)
-    if os.name == "nt":
+    if plataforma.ES_WINDOWS:
         for letra in "DEFG":
             if os.path.isdir(f"{letra}:\\"):
                 raices.append(Path(f"{letra}:\\"))
@@ -206,7 +201,7 @@ def mostrar_en_explorador(ruta):
     """Abre el Explorador de Windows con el archivo seleccionado."""
     ruta = Path(ruta)
     try:
-        if os.name == "nt":
+        if plataforma.ES_WINDOWS:
             subprocess.Popen(["explorer.exe", f"/select,{ruta}"], creationflags=_SIN_VENTANA)
         else:
             subprocess.Popen(["xdg-open", str(ruta.parent)])

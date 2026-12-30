@@ -18,3 +18,11 @@ modelos/
 # Canciones: son material con derechos de autor y el repositorio es público.
 # Las pone cada usuario en su carpeta audios/ local.
 audios/
+
+# Notas internas de desarrollo y copias locales (con rutas del equipo): no se suben
+CONTEXTO.txt
+MAPA.txt
+CLAUDE.md
+Claude outputs/
+.venv/
+respaldo_*.zip

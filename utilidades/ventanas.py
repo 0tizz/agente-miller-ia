@@ -8,8 +8,10 @@ Todo con la API de Windows (ctypes): sin PowerShell ni consola, así no hay text
 """
 import os
 import re
-import unicodedata
 from pathlib import Path
+
+from utilidades.texto import sin_tildes
+from utilidades import plataforma
 
 # Procesos que MILLER nunca cierra ni minimiza a la fuerza (sistema y el propio MILLER).
 PROTEGIDOS = {"explorer", "csrss", "winlogon", "wininit", "lsass", "services", "smss", "svchost", "dwm", "system",
@@ -38,8 +40,7 @@ WM_CLOSE, SW_MINIMIZE, SW_MAXIMIZE, SW_RESTORE = 0x0010, 6, 3, 9
 
 
 def plano(texto):
-    t = unicodedata.normalize("NFD", str(texto or "").lower())
-    return "".join(c for c in t if unicodedata.category(c) != "Mn").strip()
+    return sin_tildes(texto).strip()
 
 
 def limpiar_nombre(texto):
@@ -51,7 +52,7 @@ def limpiar_nombre(texto):
 
 
 def disponible():
-    return os.name == "nt"
+    return plataforma.ES_WINDOWS
 
 
 # ------------------------------------------------------------ API de Windows

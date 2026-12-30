@@ -1,6 +1,6 @@
 """MILLER · Instalación inicial: comprueba e instala librerías, descarga los modelos que faltan
 o copia los que ya existen en otra carpeta de MILLER (importar_desde)."""
-import os
+import hashlib
 import shutil
 import subprocess
 import sys
@@ -13,6 +13,7 @@ from pathlib import Path
 
 import configuracion
 from utilidades import entorno, seguridad
+from utilidades import plataforma
 
 # Descargas permitidas (solo estas URLs, nunca otras).
 MODELOS = {
@@ -32,14 +33,23 @@ MODELOS = {
                or bool(shutil.which("ffmpeg")),
                "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
                "dominios": ("github.com",)},
+    "significado": {"nombre": "Comprensión por significado (135 MB)",
+                    "destino": configuracion.RUTA_MODELOS / "significado",
+                    "prueba": lambda: all((configuracion.RUTA_MODELOS / "significado" / a).is_file() for a in
+                                          ("model_quantized.onnx", "tokenizer.json")),
+                    # Archivos sueltos, de una versión fija y con su huella: si llega otra cosa, no se instala.
+                    "archivos": {"model_quantized.onnx": ("https://huggingface.co/Xenova/multilingual-e5-small/resolve/761b726dd34fb83930e26aab4e9ac3899aa1fa78/onnx/model_quantized.onnx", "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193"),
+                                 "tokenizer.json": ("https://huggingface.co/Xenova/multilingual-e5-small/resolve/761b726dd34fb83930e26aab4e9ac3899aa1fa78/tokenizer.json", "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39")},
+                    "dominios": ("huggingface.co",)},
 }
 # Dónde están cada modelo dentro de una copia de MILLER (carpeta modelos/ de esa copia).
 UBICACION_EN_COPIA = {
     "vosk": ("voz", "vosk-model-small-es-0.42"),
     "voz": ("voces", "es_ES-davefx-medium"),
     "ffmpeg": ("ffmpeg-master-gpl",),
+    "significado": ("significado",),
 }
-_SIN_VENTANA = 0x08000000 if os.name == "nt" else 0
+_SIN_VENTANA = plataforma.SIN_VENTANA
 _ocupado = threading.Lock()
 
 
@@ -136,7 +146,8 @@ def descargar_modelo(clave, avisar=print, progreso=_sin_progreso):
     if m["prueba"]():
         avisar(f"{m['nombre']}: ya instalado.")
         return True
-    if not seguridad.url_segura(m["url"], m["dominios"]):
+    urls = [u for u, _h in m["archivos"].values()] if "archivos" in m else [m["url"]]
+    if not all(seguridad.url_segura(u, m["dominios"]) for u in urls):
         avisar("Descarga bloqueada por seguridad.")
         return False
     if not _ocupado.acquire(blocking=False):
@@ -144,6 +155,19 @@ def descargar_modelo(clave, avisar=print, progreso=_sin_progreso):
         return False
     temporal = Path(tempfile.mkdtemp(prefix="miller_"))
     try:
+        if "archivos" in m:
+            for nombre, (url, esperado) in m["archivos"].items():
+                avisar(f"Descargando {nombre}…")
+                _descargar(url, temporal / nombre, avisar, progreso)
+                with open(temporal / nombre, "rb") as f:
+                    if hashlib.file_digest(f, "sha256").hexdigest() != esperado:
+                        raise ValueError(f"{nombre} no es el archivo esperado")
+            Path(m["destino"]).mkdir(parents=True, exist_ok=True)
+            for nombre in m["archivos"]:
+                shutil.move(str(temporal / nombre), str(Path(m["destino"]) / nombre))
+            listo = m["prueba"]()
+            avisar(f"{m['nombre']}: {'instalado.' if listo else 'no se pudo verificar.'}")
+            return listo
         archivo = temporal / Path(m["url"]).name
         avisar(f"Descargando {m['nombre']}…")
         _descargar(m["url"], archivo, avisar, progreso)

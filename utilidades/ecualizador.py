@@ -18,10 +18,10 @@ import re
 import subprocess
 import threading
 
-from utilidades import acceso, cuota
-import time
-import unicodedata
+from utilidades import cuota
+from utilidades.texto import limpio as sin_tildes          # sin tildes ni símbolos
 from pathlib import Path
+from utilidades import plataforma
 
 BANDAS = ("graves", "medios", "agudos")
 PERFILES = {                                   # (graves, medios, agudos) en dB
@@ -38,18 +38,11 @@ SINONIMOS_BANDA = {"graves": "graves", "bajos": "graves", "bajo": "graves", "gra
 REFERENCIA = {"graves": -4.0, "medios": -7.0, "agudos": -13.0}    # dB respecto al total (mezcla equilibrada)
 LIMITE_DB, PASO_AJUSTE = 6.0, 2.0
 MAX_CACHE_MB = 1500
-SIN_VENTANA = (0x08000000 | 0x00004000) if os.name == "nt" else 0   # sin ventana y prioridad baja
+SIN_VENTANA = plataforma.SIN_VENTANA_BAJA   # sin ventana y prioridad baja
 
 
 def _limitar(v, a=-LIMITE_DB, b=LIMITE_DB):
     return max(a, min(b, v))
-
-
-def sin_tildes(texto):
-    """Minúsculas, sin tildes ni símbolos, con espacios simples."""
-    t = unicodedata.normalize("NFD", str(texto or "").lower())
-    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", t)).strip()
 
 
 def nombre_perfil(texto):
@@ -311,7 +304,7 @@ class Ecualizador:
 
     def preparar(self, archivo, avisar=True):
         """Analiza y crea la copia ecualizada en segundo plano (una sola vez por canción y curva)."""
-        if not self.ffmpeg or acceso.bloqueo("ECUALIZADOR") is not None:   # en FREE la música suena tal cual
+        if not self.ffmpeg:
             return False
         clave = (str(archivo), self.estado["modo"], self.estado["perfil"],
                  tuple(sorted(self.ganancias(archivo).items())))

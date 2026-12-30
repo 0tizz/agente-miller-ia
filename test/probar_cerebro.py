@@ -7,7 +7,10 @@ if str(RAIZ) not in _sys.path:
 from cerebro.cerebro import Cerebro
 CASOS = {
     # música (no debe cambiar)
-    "pon musica": "REPRODUCIR_MUSICA", "pausa": "PAUSAR_MUSICA", "siguiente cancion": "SIGUIENTE_CANCION",
+    "pon musica": "REPRODUCIR_MUSICA", "pausa": "PAUSAR_MUSICA", "siguiente cancion": "SIGUIENTE_CANCION", "cambia de cancion": "SIGUIENTE_CANCION", "cambiala": "SIGUIENTE_CANCION",
+    "hablemos": "MODO_LLAMADA", "miller hablemos": "MODO_LLAMADA", "activar modo llamada": "MODO_LLAMADA",
+    "activa el modo llamada": "MODO_LLAMADA", "fin de la llamada": "FIN_LLAMADA", "desactiva el modo llamada": "FIN_LLAMADA",
+    "la musica de los ochenta": "DESCONOCIDA",
     "limpia la cola": "LIMPIAR_COLA_AUDIO", "lista las canciones": "LISTAR_AUDIOS",
     "sube el volumen": "SUBIR_VOLUMEN", "que hora es": "HORA",
     "estado de la biblioteca": "ESTADO_BIBLIOTECA", "cuales canciones estan danadas": "LISTAR_DANADOS_BIBLIOTECA",
@@ -28,7 +31,15 @@ CASOS = {
     "cierra word": "CERRAR_APLICACION", "abre youtube": "ABRIR_SITIO_WEB", "abre la carpeta documentos": "ABRIR_CARPETA",
     "descarga la cancion amorfoda": "DESCARGAR_MUSICA", "bajame el tema de bob marley": "DESCARGAR_MUSICA",
     "baja el volumen": "BAJAR_VOLUMEN", "como va la descarga": "ESTADO_DESCARGA", "cancela la descarga": "CANCELAR_DESCARGA",
-    "que has aprendido": "RESUMEN_APRENDIZAJE", "cual es mi cancion favorita": "CANCION_FAVORITA",
+    "que has aprendido": "RESUMEN_APRENDIZAJE", "cual es mi cancion favorita": "FAVORITA_DEL_USUARIO",
+    # canciones favoritas: la de MILLER (su gusto propio) y la del usuario (lo que usted marcó o más ha sonado)
+    "miller pon tu cancion favorita": "PONER_FAVORITA_DE_MILLER", "pon tu canción favorita": "PONER_FAVORITA_DE_MILLER",
+    "cual es tu cancion favorita": "FAVORITA_DE_MILLER", "miller cual es tu cancion favorita": "FAVORITA_DE_MILLER",
+    "que cancion te gusta mas": "FAVORITA_DE_MILLER", "miller cual es mi cancion favorita": "FAVORITA_DEL_USUARIO",
+    "mi cancion favorita": "FAVORITA_DEL_USUARIO", "que cancion me gusta mas": "FAVORITA_DEL_USUARIO",
+    "cancion favorita": "CANCION_FAVORITA", "pon las canciones que me gustan": "PONER_FAVORITAS",
+    "que canciones me gustan": "LISTAR_FAVORITAS", "me gusta esta cancion": "ME_GUSTA_CANCION",
+    "te gusta esta cancion": "GUSTO_MUSICAL",
     "como estas": "ESTADO", "que puedes hacer": "AYUDA", "que canciones tengo": "LISTAR_AUDIOS",
 }
 print("=" * 60)

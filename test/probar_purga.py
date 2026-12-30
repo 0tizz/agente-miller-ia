@@ -76,6 +76,25 @@ comprobar(resultado is not None and not purga.pedida(), "al cerrar se hace y la 
 comprobar(not (datos / "memoria.json").exists(), "tras la petición, la memoria desaparece")
 comprobar((base / "audios" / "cancion.mp3").exists(), "las canciones siguen en su sitio")
 
+print("5. Por partes, con copia y con vuelta atrás")
+for nombre in purga.ARCHIVOS_DATOS:
+    escribir(datos / nombre, nombre.encode())
+purga.pedir(["musica"])
+purga.ejecutar_si_pedida(base)
+comprobar(not (datos / "memoriamusical.json").exists() and (datos / "memoria.json").exists() and (datos / "yo.json").exists(),
+          "solo se olvida la parte elegida")
+comprobar(purga.ultimo_respaldo(base) is not None, "antes de borrar deja una copia")
+purga.pedir_recuperacion()
+purga.ejecutar_si_pedida(base)
+comprobar((datos / "memoriamusical.json").exists() and (datos / "memoriamusical.json").read_bytes() == b"memoriamusical.json",
+          "recuperar la pone como estaba")
+comprobar(purga.medir(base)["recuerdos"] > 0, "se sabe cuánto ocupa cada parte")
+real, purga.respaldar = purga.respaldar, lambda *a, **k: (_ for _ in ()).throw(OSError("disco lleno"))
+purga.pedir()
+purga.ejecutar_si_pedida(base)
+purga.respaldar = real
+comprobar((datos / "memoria.json").exists(), "si no puede guardar la copia, no borra nada")
+
 shutil.rmtree(TEMPORAL, ignore_errors=True)
 print()
 if fallos:

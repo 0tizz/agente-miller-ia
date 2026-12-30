@@ -3,8 +3,7 @@
 Como el Explorador de Windows, con dos discos dentro de la carpeta de MILLER:
 - MILLER: la raíz. Muestra sus dos discos.
 - Disco local (C:): la carpeta de MILLER con el programa, los modelos y los datos (salvo audios).
-  Para entrar y para hacer cualquier cosa hacen falta las DOS llaves: PRO y NIÑOS (boy).
-- Archivos de MILLER: la carpeta audios. Se ve sin llave; modificarla necesita PRO. Su raíz se divide en
+- Archivos de MILLER: la carpeta audios. Su raíz se divide en
   secciones globales (Biblioteca musical, Documentos, Vídeos y Otros archivos si hay): son vistas de los
   archivos de audios, no carpetas en disco. No se renombran, no se borran y no se pega nada dentro de ellas.
 
@@ -13,25 +12,29 @@ Reglas:
 - datos\\seguridad se ve (nombre y tamaño), pero no se abre ni se copia: ahí están las claves y las firmas.
 - datos entero solo se mira: no se renombra, no se copia y no se borra desde aquí. La única escritura
   en datos es la papelera del propio explorador (datos\\papelera_explorador).
-- Modificar (crear carpetas, copiar, cortar y pegar, renombrar, eliminar) necesita la llave PRO.
+- Modificar (crear carpetas, copiar, cortar y pegar, renombrar, eliminar) está siempre disponible.
 - Lo que MILLER está usando (canción sonando, cola, historial) no se mueve, renombra ni borra.
 - Las raíces de los discos no se renombran ni se borran. Abrir solo con el programa predeterminado;
   nunca ejecutables ni scripts.
 """
 import os
+import shutil
+import re
 from datetime import datetime
 from pathlib import Path
 
 from utilidades import seguridad
+from utilidades.formatos import REPRODUCIBLES
 
 RAIZ_MILLER = "MILLER"
 DISCOS = {"programa": "Disco local (C:)", "archivos": "Archivos de MILLER"}
 CARPETA_ARCHIVOS = "audios"
-LLAVES_DISCO_C = frozenset({"pro", "boy"})
 PROTEGIDA = ("datos", "seguridad")
 PAPELERA = ("datos", "papelera_explorador")
-MENSAJE_PRO = "Negativo. Modificar necesita la llave PRO: póngala en la página MILLER, señor."
-MENSAJE_BLOQUEADO = "Negativo. El disco local (C:) necesita las llaves PRO y NIÑOS: póngalas en la página MILLER, señor."
+# Las cuatro secciones de la papelera. Cada cosa va a una sola, la que le toque primero (ver seccion_de_papelera).
+SECCIONES_PAPELERA = ("borrados", "duplicados", "danados", "riesgo")
+# Lo que se puede vaciar de una vez: nada de aquí se pierde que no tenga otra copia. RIESGO se vacía aparte, nombrándolo.
+SECCIONES_VACIADO_GENERAL = ("borrados", "duplicados", "danados")
 _INVALIDOS = set('<>:"/\\|?*')
 _RESERVADOS = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
@@ -78,11 +81,6 @@ def raiz_de(base, vista):
 def es_raiz_de_disco(base, ruta):
     r = _resuelta(ruta)
     return r is not None and (r == raiz_de(base, "programa") or r == raiz_de(base, "archivos"))
-
-
-def puede_ver(vista, llaves):
-    """Archivos de MILLER se ven siempre; Disco local (C:) solo con las dos llaves."""
-    return vista != "programa" or LLAVES_DISCO_C <= set(llaves or ())
 
 
 def en_datos(base, ruta):
@@ -139,18 +137,20 @@ def tipo_de(ruta, es_carpeta):
     return f"Archivo {extension.upper()}" if extension else "Archivo"
 
 
-def _entrada(ruta, es_carpeta, st, base):
+def _entrada(ruta, es_carpeta, st, partes):
+    """partes: las de su carpeta dentro de MILLER, ya resueltas (se calculan una vez por carpeta, no por archivo)."""
+    propias = tuple(p.lower() for p in (*partes, ruta.name)[:2])
     return {
         "nombre": ruta.name, "ruta": ruta, "carpeta": es_carpeta, "unidad": None,
         "tipo": tipo_de(ruta, es_carpeta),
         "tamano": None if es_carpeta else st.st_size,
         "modificado": fecha_legible(st.st_mtime), "mtime": st.st_mtime,
-        "protegida": protegida(base, ruta), "solo_lectura": en_datos(base, ruta), "bloqueada": False,
+        "protegida": propias == PROTEGIDA, "solo_lectura": propias[0] == "datos", "bloqueada": False,
     }
 
 
 SECCIONES = (
-    ("Biblioteca musical", frozenset({".mp3", ".wav", ".ogg", ".flac"})),
+    ("Biblioteca musical", REPRODUCIBLES),
     ("Documentos", frozenset({".pdf", ".doc", ".docx", ".txt", ".md", ".rtf", ".odt", ".csv",
                               ".xls", ".xlsx", ".ppt", ".pptx"})),
     ("Vídeos", frozenset({".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".m4v", ".flv"})),
@@ -223,27 +223,27 @@ def _listar_seccion(seccion, base):
                     st = entrada.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                salida.append(_entrada(Path(entrada.path), False, st, base))
+                salida.append(_entrada(Path(entrada.path), False, st, (CARPETA_ARCHIVOS,)))
     except OSError:
         return []
     salida.sort(key=lambda e: e["nombre"].lower())
     return salida
 
 
-def listar(carpeta, base, llaves=()):
+def listar(carpeta, base):
     """Entradas de una carpeta: carpetas primero, luego archivos, por nombre. Los enlaces se omiten.
     La carpeta de MILLER (disco C:) no muestra audios: eso está en Archivos de MILLER. La raíz de Archivos de
-    MILLER muestra sus secciones; los archivos se ven dentro de cada una. Sin las llaves que pide el disco, sale vacía."""
+    MILLER muestra sus secciones; los archivos se ven dentro de cada una."""
     carpeta = Path(carpeta)
     vista = vista_de(base, carpeta)
-    if vista is None or not puede_ver(vista, llaves):
+    if vista is None:
         return []
     seccion = seccion_de(base, carpeta)
     if seccion is not None:
         return _listar_seccion(seccion, base)
     if not carpeta.is_dir():
         return []
-    resuelta = _resuelta(carpeta)
+    resuelta, partes = _resuelta(carpeta), _partes(base, carpeta)
     en_raiz_c = vista == "programa" and resuelta == _resuelta(base)
     en_raiz_archivos = vista == "archivos" and resuelta == _resuelta(raiz_de(base, "archivos"))
     entradas = []
@@ -261,7 +261,7 @@ def listar(carpeta, base, llaves=()):
                     st = entrada.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                entradas.append(_entrada(Path(entrada.path), es_carpeta, st, base))
+                entradas.append(_entrada(Path(entrada.path), es_carpeta, st, partes))
     except OSError:
         return []
     if en_raiz_archivos:
@@ -270,21 +270,21 @@ def listar(carpeta, base, llaves=()):
     return entradas
 
 
-def unidades(base, llaves=()):
-    """La raíz de MILLER: sus dos discos. El de C: siempre aparece; sin las dos llaves va bloqueado."""
+def unidades(base):
+    """La raíz de MILLER: sus dos discos."""
     salida = []
     for vista in ("programa", "archivos"):
         salida.append({
             "nombre": DISCOS[vista], "ruta": raiz_de(base, vista), "carpeta": True, "unidad": vista,
             "tipo": "Disco local" if vista == "programa" else "Carpeta de archivos",
             "tamano": None, "modificado": "", "mtime": 0.0,
-            "protegida": False, "solo_lectura": False, "bloqueada": not puede_ver(vista, llaves),
+            "protegida": False, "solo_lectura": False, "bloqueada": False,
         })
     return salida
 
 
-def subcarpetas(carpeta, base, llaves=()):
-    return [e for e in listar(carpeta, base, llaves) if e["carpeta"]]
+def subcarpetas(carpeta, base):
+    return [e for e in listar(carpeta, base) if e["carpeta"]]
 
 
 def ordenar(entradas, clave="nombre", descendente=False):
@@ -301,12 +301,41 @@ def ordenar(entradas, clave="nombre", descendente=False):
     return carpetas + archivos
 
 
+def _plano_busqueda(texto):
+    """Minúsculas, sin tildes y con «-», «_» o «.» como espacios: «Bad_Bunny-Amorfoda» ≈ «bad bunny amorfoda»."""
+    import unicodedata
+    t = unicodedata.normalize("NFD", str(texto or "").lower())
+    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
+    return " ".join(re.sub(r"[\W_]+", " ", t).split())
+
+
+def relevancia(nombre, buscado):
+    """0 si el nombre (sin extensión) es lo buscado, 1 si empieza por ello, 2 si una palabra empieza por ello, 3 si lo
+    contiene, 4 si contiene todas sus palabras en cualquier orden; None si no coincide."""
+    b = _plano_busqueda(buscado)
+    if not b:
+        return 5
+    n = _plano_busqueda(Path(str(nombre)).stem) or _plano_busqueda(nombre)
+    if n == b:
+        return 0
+    if n.startswith(b):
+        return 1
+    if (" " + n).find(" " + b) >= 0:
+        return 2
+    if b in n or b in _plano_busqueda(nombre):
+        return 3
+    if all(p in n for p in b.split()):
+        return 4
+    return None
+
+
 def filtrar(entradas, texto):
-    """Las entradas cuyo nombre contiene el texto, sin distinguir mayúsculas. Vacío = todas."""
-    buscado = (texto or "").strip().lower()
-    if not buscado:
+    """Las entradas que coinciden con el texto (sin distinguir mayúsculas ni tildes), las más parecidas primero: la
+    canción que se busca sale la primera. Dentro de la misma relevancia se respeta el orden elegido. Vacío = todas."""
+    if not (texto or "").strip():
         return list(entradas)
-    return [e for e in entradas if buscado in e["nombre"].lower()]
+    filas = [(r, i, e) for i, e in enumerate(entradas) if (r := relevancia(e["nombre"], texto)) is not None]
+    return [e for _r, _i, e in sorted(filas, key=lambda f: (f[0], f[1]))]
 
 
 def _plural(n, uno, varios):
@@ -350,13 +379,11 @@ def medir_carpeta(ruta, base=None):
     return {"archivos": archivos, "carpetas": carpetas, "bytes": bytes_, "errores": errores}
 
 
-def abrir_permitido(base, ruta, llaves=()):
+def abrir_permitido(base, ruta):
     """(ok, motivo). Solo archivos normales dentro de MILLER, no en datos\\seguridad y no ejecutables."""
     ruta = Path(ruta)
     if not dentro_de(base, ruta):
         return False, "Negativo. Eso está fuera de MILLER, señor."
-    if not puede_ver(vista_de(base, ruta), llaves):
-        return False, MENSAJE_BLOQUEADO
     if ruta.is_symlink():
         return False, "Negativo. Los enlaces no se abren desde aquí, señor."
     if ruta.is_dir():
@@ -439,23 +466,19 @@ def nombre_copia(carpeta, nombre):
     return candidato
 
 
-def puede_crear_en(base, carpeta, llaves):
+def puede_crear_en(base, carpeta):
     """(ok, motivo) para crear, copiar o pegar dentro de una carpeta de MILLER."""
     c = Path(carpeta)
     if seccion_de(base, c) is not None:
         return False, "Negativo. Las secciones son vistas: para crear o pegar, entre en una carpeta de archivos, señor."
     if not dentro_de(base, c) or not c.is_dir() or c.is_symlink():
         return False, "Negativo. Esa carpeta no está en MILLER, señor."
-    if not puede_ver(vista_de(base, c), llaves):
-        return False, MENSAJE_BLOQUEADO
     if en_datos(base, c):
         return False, "Negativo. datos solo se puede mirar: aquí no se crea ni se pega nada, señor."
-    if "pro" not in set(llaves or ()):
-        return False, MENSAJE_PRO
     return True, ""
 
 
-def modificable(base, ruta, llaves):
+def modificable(base, ruta):
     """(ok, motivo) para renombrar, eliminar o mover algo. Las raíces de los discos y datos no se tocan."""
     r = Path(ruta)
     if r.is_symlink():
@@ -466,16 +489,12 @@ def modificable(base, ruta, llaves):
         return False, "Negativo. Una sección no se renombra ni se borra: es una vista de sus archivos, señor."
     if es_raiz_de_disco(base, r):
         return False, "Negativo. La raíz de un disco no se renombra ni se borra, señor."
-    if not puede_ver(vista_de(base, r), llaves):
-        return False, MENSAJE_BLOQUEADO
     if en_datos(base, r):
         return False, "Negativo. datos guarda la memoria y las claves de MILLER: solo se puede mirar, señor."
-    if "pro" not in set(llaves or ()):
-        return False, MENSAJE_PRO
     return True, ""
 
 
-def copiable(base, ruta, llaves):
+def copiable(base, ruta):
     """(ok, motivo) para copiar o cortar: hay que poder verlo, y no puede ser un disco ni estar en datos."""
     r = Path(ruta)
     if r.is_symlink():
@@ -486,8 +505,6 @@ def copiable(base, ruta, llaves):
         return False, "Negativo. Un disco entero no se copia desde aquí, señor."
     if seccion_de(base, r) is not None:
         return False, "Negativo. Una sección no se copia: copie los archivos que hay dentro, señor."
-    if not puede_ver(vista_de(base, r), llaves):
-        return False, MENSAJE_BLOQUEADO
     if protegida(base, r):
         return False, "datos\\seguridad guarda las claves: no se copia."
     if en_datos(base, r):
@@ -513,3 +530,81 @@ def destino_papelera(base, ruta, ahora):
         destino = carpeta / f"{marca}_{n}_{nombre}"
         n += 1
     return destino
+
+
+# ------------------------------------------------------------ papelera: verla, devolver y borrar
+_RE_FECHADO = re.compile(r"^(\d{8})-(\d{6})_(.+)$", re.S)
+ORIGENES = "origenes.json"
+
+
+def anotar_origen(base, destino, origen):
+    """Recuerda de dónde salió lo que se manda a la papelera, para poder devolverlo a su sitio."""
+    from utilidades import seguridad
+    carpeta = Path(base).resolve().joinpath(*PAPELERA)
+    datos = seguridad.leer_json(carpeta / ORIGENES, None) or {}
+    datos[Path(destino).name] = str(origen)
+    seguridad.escribir_json(carpeta / ORIGENES, {n: r for n, r in datos.items() if (carpeta / n).exists()}, respaldo=False)
+
+
+def en_papelera(base):
+    """Los archivos y carpetas de la papelera, del más nuevo al más viejo."""
+    from utilidades import seguridad
+    carpeta, salida = Path(base).resolve().joinpath(*PAPELERA), []
+    if not carpeta.is_dir():
+        return salida
+    origenes = seguridad.leer_json(carpeta / ORIGENES, None) or {}
+    for ruta in carpeta.iterdir():
+        if ruta.name.startswith(ORIGENES):
+            continue
+        m = _RE_FECHADO.match(ruta.name)
+        try:
+            tam = sum(p.stat().st_size for p in ruta.rglob("*") if p.is_file()) if ruta.is_dir() else ruta.stat().st_size
+            ts = datetime.strptime(m[1] + m[2], "%Y%m%d%H%M%S").timestamp() if m else ruta.stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        salida.append({"ruta": ruta, "nombre": m[3] if m else ruta.name, "tamano": tam, "ts": ts, "origen": origenes.get(ruta.name)})
+    return sorted(salida, key=lambda e: -e["ts"])
+
+
+def seccion_de_papelera(entrada):
+    """La sección de la papelera donde va una cosa: una sola. Lo que se perdería al borrarlo va primero, luego lo malo,
+    luego lo repetido; lo que no tiene problema queda en BORRADOS. Lo que mandó el usuario solo cuenta como riesgo
+    cuando le quedan tres días o menos: hasta entonces, borrarlo fue decisión suya."""
+    suya = entrada.get("categoria") in ("papelera", "archivo")
+    urgente = entrada.get("dias") is not None and entrada["dias"] <= 3
+    if entrada.get("sola") and (urgente or not suya):
+        return "riesgo"
+    if entrada.get("danado") or entrada.get("categoria") in ("danados", "adulterados", "no_compatibles"):
+        return "danados"
+    if entrada.get("copia") or entrada.get("categoria") == "duplicados":
+        return "duplicados"
+    return "borrados"
+
+
+def devolver_de_papelera(base, entrada):
+    """A donde estaba; si no se sabe o ya hay algo con ese nombre, no pisa nada. Devuelve la ruta final."""
+    base = Path(base).resolve()
+    destino = Path(entrada["origen"]) if entrada.get("origen") else base / "datos" / "recuperados" / entrada["nombre"]
+    if not dentro_de(base, destino.parent):
+        destino = base / "datos" / "recuperados" / entrada["nombre"]
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    libre, n = destino, 1
+    while libre.exists():
+        n += 1
+        libre = destino.with_name(f"{destino.stem} ({n}){destino.suffix}")
+    shutil.move(str(entrada["ruta"]), str(libre))
+    return libre
+
+
+def borrar_de_papelera(base, rutas):
+    """Borrado definitivo. Solo lo que está directamente dentro de la papelera. Devuelve cuántos."""
+    carpeta, n = Path(base).resolve().joinpath(*PAPELERA), 0
+    for ruta in map(Path, rutas):
+        if ruta.parent.resolve() != carpeta or ruta.name.startswith(ORIGENES):
+            continue
+        if ruta.is_dir() and not ruta.is_symlink():
+            shutil.rmtree(ruta)
+        else:
+            ruta.unlink()
+        n += 1
+    return n

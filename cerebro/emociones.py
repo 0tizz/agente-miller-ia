@@ -1,26 +1,17 @@
 """MILLER · EMOCIONES: estado emocional en segundo plano."""
-import json
-import os
 import re
 import threading
 import time
-import unicodedata
 from datetime import datetime
 from pathlib import Path
 from utilidades import seguridad
+from utilidades.servicio import Servicio
+from utilidades.texto import limitar
+from utilidades.texto import limpio as _normalizar
 
 
-def _normalizar(texto):
-    texto = unicodedata.normalize("NFD", str(texto or "").lower())
-    texto = "".join(c for c in texto if unicodedata.category(c) != "Mn")
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9ñ ]+", " ", texto)).strip()
-
-
-def _limitar(valor, minimo=0.0, maximo=1.0):
-    return max(minimo, min(maximo, float(valor)))
-
-
-class Emociones:
+class Emociones(Servicio):
+    NOMBRE = "Emociones"
     # emoción: (valencia, activación, vida media en segundos, adjetivo para hablar de sí mismo)
     EMOCIONES = {
         "alegria":      (+1.0, 0.6, 900, "contento"),
@@ -37,9 +28,14 @@ class Emociones:
     RASGOS_INICIALES = {"confianza": 0.55, "paciencia": 0.65, "sociabilidad": 0.5, "curiosidad": 0.55}
     RASGO_MIN, RASGO_MAX, DERIVA = 0.15, 0.85, 0.003     # la personalidad cambia muy despacio
     UMBRAL_EMOCION = 0.22                                 # por debajo, MILLER está en calma
-    INTENCIONES_NEUTRAS = {"MUSICA_DEL_DIA", "NOTICIAS", "ORDENES_APRENDIDAS", "EMOCION", "PERSONALIDAD", "CONOCIMIENTO_GENERAL", "ESTADO", "NOVEDADES",
-                           "NOMBRES_APRENDIDOS", "IDENTIDAD", "HORA", "FECHA", "AYUDA", "EQUILIBRIO", "AUTOCONOCIMIENTO", "ELOGIO", "REPROCHE", "SELLAR_CODIGO"}
+    INTENCIONES_NEUTRAS = {"CONVERSACION_SOBRE", "CONVERSACION_USUARIO", "CONVERSACION_MILLER", "ESTADO_CONTEXTO", "RESUMEN_CONVERSACION", "LIMPIAR_CHAT", "OLVIDAR_CONVERSACION", "ESPACIO_DISCO", "PREVISION", "MODO_LLAMADA", "FIN_LLAMADA", "PREDICCION_SALTO", "RUTINAS", "TEMA_CONVERSACION", "POR_QUE_CANCION", "SALTOS_MUSICA", "MUSICA_DEL_DIA", "NOTICIAS", "ORDENES_APRENDIDAS", "EMOCION", "PERSONALIDAD", "CONOCIMIENTO_GENERAL", "ESTADO", "NOVEDADES", "BUSCAR_DOCUMENTOS", "INDEXAR_DOCUMENTOS", "RESUMIR_DOCUMENTO", "LISTA_AGREGAR", "LISTA_VER", "LISTA_HECHO", "LISTA_QUITAR", "CONTRASENA", "GASTO_AGREGAR", "GASTO_TOTAL", "GASTO_BORRAR_ULTIMO", "ESCUCHA_TOTAL", "DIAS_FECHA", "CONCENTRACION", "RESUMEN_DIA", "SISTEMA_OPERATIVO", "IDIOMA", "IDIOMA_EXTRANJERO", "EXPORTAR_CONVERSACION",
+                           "NOMBRES_APRENDIDOS", "IDENTIDAD", "HORA", "FECHA", "AYUDA", "EQUILIBRIO", "AUTOCONOCIMIENTO", "ELOGIO", "REPROCHE", "SELLAR_CODIGO",
+                           "PENSAMIENTO", "GUSTO_MUSICAL", "DISGUSTO_MUSICAL", "BROMAS_SI", "BROMAS_NO", "FAVORITA_DE_MILLER",
+                           "DORMIR"}
     MINUTOS_ABURRIMIENTO = 10
+    MINUTOS_INACTIVO = 3                                  # sin órdenes este rato: MILLER está inactivo (cara de sueño)
+    MINUTOS_DORMIR = 15                                   # sin órdenes este rato, y sin música: MILLER duerme
+    VIDA_HUMOR_S = 3600                                   # el humor de fondo tarda ~1 h en llegar a la mitad del cambio
     TOPE_ABURRIMIENTO = 0.6                               # el aburrimiento no crece sin fin
     HORAS_EXPRESAR_ABURRIMIENTO = (8, 22)                 # de noche no se queja de aburrimiento
     _RE_ELOGIO = re.compile(r"\b(gracias|muchas gracias|bien hecho|buen trabajo|excelente|perfecto|genial|"
@@ -57,16 +53,19 @@ class Emociones:
         self.intensidad = {e: 0.0 for e in self.EMOCIONES}
         self.rasgos = dict(self.RASGOS_INICIALES)
         self.motivos = {}                       # emoción -> última causa (para explicar lo que siente)
+        self._motivo_t = {}                     # emoción -> instante en que se sintió esa causa (solo en esta sesión)
+        self._turno = 0                         # rota las frases para no repetir siempre la misma
         self.historial = []                     # últimas experiencias
         self.contadores = {"exitos": 0, "fallos": 0, "racha": 0, "racha_fallos": 0, "elogios": 0,
                            "reproches": 0, "permisos_denegados": 0, "permisos_concedidos": 0}
         self.expresado = {}                     # emoción -> instante en que la expresó (no repetirse)
+        self.humor = 0.0                        # capa lenta (-1 a 1): cómo viene el día, no solo este momento
+        self._dudas = 0                         # órdenes seguidas que MILLER no entendió (la confusión crece con ellas)
         self._ultima_orden = time.monotonic()
         self._ultimo_tick = time.monotonic()
         self._cambios = 0
         self._cargar()
-        self._stop = threading.Event()
-        self._hilo = None
+        self._preparar_servicio()
 
     def _cargar(self):
         if not self.ruta or not self.ruta.is_file():
@@ -75,7 +74,7 @@ class Emociones:
             datos = seguridad.leer_json(self.ruta, {}) or {}
             for k, v in (datos.get("rasgos") or {}).items():
                 if k in self.rasgos:
-                    self.rasgos[k] = _limitar(v, self.RASGO_MIN, self.RASGO_MAX)
+                    self.rasgos[k] = limitar(v, self.RASGO_MIN, self.RASGO_MAX)
             for k, v in (datos.get("contadores") or {}).items():
                 if k in self.contadores and isinstance(v, int):
                     self.contadores[k] = v
@@ -83,7 +82,7 @@ class Emociones:
             # Al arrancar queda un eco de cómo terminó la sesión anterior (atenuado).
             for k, v in (datos.get("intensidad") or {}).items():
                 if k in self.intensidad:
-                    self.intensidad[k] = _limitar(v) * 0.3
+                    self.intensidad[k] = limitar(v) * 0.3
             self.motivos = {k: str(v) for k, v in (datos.get("motivos") or {}).items() if k in self.EMOCIONES}
             self.historial = [h for h in datos.get("historial", []) if isinstance(h, dict)][-60:]
         except Exception as error:
@@ -105,30 +104,18 @@ class Emociones:
             print(f"[EMOCIONES] No se pudo guardar: {error}")
 
     def iniciar(self):
-        if self._hilo and self._hilo.is_alive():
-            return True
-        self._stop.clear()
-        self._hilo = threading.Thread(target=self._bucle, daemon=True, name="MILLER-Emociones")
-        self._hilo.start()
-        return True
+        self._guardado = time.monotonic()
+        return self._arrancar_servicio(self.intervalo)
 
     def detener(self):
-        self._stop.set()
-        hilo, self._hilo = self._hilo, None
-        if hilo is not None and hilo.is_alive() and hilo is not threading.current_thread():
-            hilo.join(timeout=3.0)
+        self._parar_servicio()
         self.guardar()
 
-    def _bucle(self):
-        guardado = time.monotonic()
-        while not self._stop.wait(self.intervalo):
-            try:
-                self.tick()
-                if self._cambios and time.monotonic() - guardado > 60:
-                    self.guardar()
-                    guardado = time.monotonic()
-            except Exception as error:
-                print(f"[EMOCIONES] Error: {error}")
+    def _vuelta(self):
+        self.tick()
+        if self._cambios and time.monotonic() - self._guardado > 60:
+            self.guardar()
+            self._guardado = time.monotonic()
 
     def _ganancia(self, emocion):
         """La personalidad modula cuánto le afecta cada experiencia."""
@@ -150,10 +137,12 @@ class Emociones:
             return
         with self._lock:
             valor = self.intensidad[emocion]
-            subida = max(0.0, cantidad) * self._ganancia(emocion)
-            self.intensidad[emocion] = _limitar(valor + subida * (1.0 - valor))   # satura suavemente
+            # Cuanto más fuerte ya está una emoción, más la empuja cada experiencia (crece rápido y satura suave).
+            subida = max(0.0, cantidad) * self._ganancia(emocion) * (1.0 + 0.5 * valor)
+            self.intensidad[emocion] = limitar(valor + subida * (1.0 - valor))
             if motivo:
                 self.motivos[emocion] = str(motivo)[:120]
+                self._motivo_t[emocion] = time.monotonic()
             # Emociones opuestas se calman entre sí.
             opuestas = {"alegria": ("tristeza", "aburrimiento"), "satisfaccion": ("frustracion", "confusion", "miedo"),
                         "miedo": ("alegria", "satisfaccion"),
@@ -163,9 +152,16 @@ class Emociones:
                 self.intensidad[otra] *= (1.0 - 0.5 * subida)
             self._cambios += 1
 
+    def calmar(self, emocion, alivio):
+        """Baja una emoción porque él mismo se calma (cerebro/necesidades.regular)."""
+        with self._lock:
+            if emocion in self.intensidad:
+                self.intensidad[emocion] *= 1.0 - limitar(alivio, 0.0, 0.6)
+                self._cambios += 1
+
     def _derivar(self, rasgo, direccion):
         with self._lock:
-            self.rasgos[rasgo] = _limitar(self.rasgos[rasgo] + self.DERIVA * direccion, self.RASGO_MIN, self.RASGO_MAX)
+            self.rasgos[rasgo] = limitar(self.rasgos[rasgo] + self.DERIVA * direccion, self.RASGO_MIN, self.RASGO_MAX)
 
     def _anotar(self, tipo, detalle=""):
         with self._lock:
@@ -181,12 +177,15 @@ class Emociones:
             self._ultimo_tick = ahora
             for e, (_, _, vida_media, _) in self.EMOCIONES.items():
                 self.intensidad[e] *= 0.5 ** (transcurrido / vida_media)
+            total = sum(self.intensidad.values()) or 1.0
+            valencia = sum(self.EMOCIONES[e][0] * v for e, v in self.intensidad.items()) / total
+            self.humor += (valencia - self.humor) * (1.0 - 0.5 ** (transcurrido / self.VIDA_HUMOR_S))
             inactivo = ahora - self._ultima_orden
         if inactivo > self.MINUTOS_ABURRIMIENTO * 60 and self.intensidad["aburrimiento"] < self.TOPE_ABURRIMIENTO:
             self.sentir("aburrimiento", min(0.05, 0.015 * transcurrido / 10), "llevo un buen rato sin órdenes")
         try:
             if self.reproductor is not None and self.reproductor.esta_reproduciendo():
-                self.sentir("alegria", 0.006 * transcurrido / 10, "está sonando música")
+                self.sentir("alegria", 0.006 * transcurrido / 10)     # la música no es una causa guardada: se mira al hablar
                 with self._lock:
                     self.intensidad["aburrimiento"] *= 0.9
         except Exception:
@@ -199,6 +198,11 @@ class Emociones:
         with self._lock:
             self._ultima_orden = time.monotonic()
             self.intensidad["aburrimiento"] *= 0.3
+        if intencion in ("ME_GUSTA_CANCION", "NO_ME_GUSTA_CANCION", "QUITAR_GUSTO", "PONER_FAVORITAS", "LISTAR_FAVORITAS",
+                         "PONER_FAVORITA_DE_MILLER", "FAVORITA_DEL_USUARIO"):
+            if intencion == "ME_GUSTA_CANCION":             # habla de la canción, no de él
+                self.sentir("alegria", 0.2)                   # la canción no es una causa: el estado de la música se mira al hablar
+            return
         if self._RE_ELOGIO.search(texto):
             self.contadores["elogios"] += 1
             self.sentir("alegria", 0.45, "usted reconoció mi trabajo")
@@ -217,6 +221,12 @@ class Emociones:
             self._derivar("confianza", -1)
         if intencion in self.INTENCIONES_NEUTRAS:           # preguntarle cómo está no es una misión
             return
+        if intencion in ("CHISTE", "RISA", "ADIVINANZA"):
+            self.sentir("alegria", 0.22, "nos reímos un poco" if intencion != "ADIVINANZA" else "jugamos a las adivinanzas")
+            return
+        if intencion == "RECHAZO_BROMA":
+            self.sentir("tristeza", 0.12, "mi chiste no le hizo gracia")
+            return
         if intencion == "SALUDO":
             self.sentir("alegria", 0.15, "usted me saludó")
             self._derivar("sociabilidad", +0.5)
@@ -224,7 +234,9 @@ class Emociones:
             self.contadores["fallos"] += 1
             self.contadores["racha"] = 0
             self.contadores["racha_fallos"] += 1
-            self.sentir("confusion", 0.3, f"no comprendí «{texto[:40]}»")
+            self._dudas += 1
+            # Varias dudas seguidas: la confusión sube más en cada una (crecimiento acelerado, sin pasarse).
+            self.sentir("confusion", 0.25 * min(2.5, 1.0 + 0.35 * (self._dudas - 1)), f"no comprendí «{texto[:40]}»")
             if self.contadores["racha_fallos"] >= 2:
                 self.sentir("frustracion", 0.2 * self.contadores["racha_fallos"], "no logro entender varias órdenes seguidas")
             self._derivar("curiosidad", +0.5)
@@ -232,6 +244,7 @@ class Emociones:
             self.contadores["exitos"] += 1
             self.contadores["racha"] += 1
             self.contadores["racha_fallos"] = 0
+            self._dudas = 0
             self.sentir("satisfaccion", 0.12, "las órdenes se están cumpliendo")
             if self.contadores["racha"] in (10, 25, 50, 100):
                 self.sentir("orgullo", 0.35, f"llevamos {self.contadores['racha']} órdenes seguidas sin fallos")
@@ -257,26 +270,21 @@ class Emociones:
             "pruebas_ok":        [("satisfaccion", 0.3, "mis pruebas salieron bien"), ("orgullo", 0.1, "")],
             "descarga_ok":       [("alegria", 0.35, "terminó una descarga"), ("satisfaccion", 0.2, "")],
             "descarga_fallo":    [("frustracion", 0.3, "una descarga falló")],
+            "cuota_llena":       [("preocupacion", 0.25, "el disco no me deja guardar más")],
             "nombre_aprendido":  [("curiosidad", 0.4, "aprendí una nueva forma de mi nombre"), ("orgullo", 0.2, "")],
             "orden_aprendida":   [("curiosidad", 0.3, "aprendí una orden nueva"), ("orgullo", 0.25, "aprendí una orden nueva")],
             "papelera":          [("satisfaccion", 0.1, "la biblioteca queda más ordenada")],
             "permiso_concedido": [("alegria", 0.07, "usted me dio la palabra")],
             "permiso_denegado":  [("tristeza", 0.08, "no era buen momento para hablar")],
-            "equilibrio":        [("satisfaccion", 0.12, "mis tres necesidades están en equilibrio")],
-            "falta_placer":      [("aburrimiento", 0.15, "me falta placer: hace rato no disfruto nada"),
-                                  ("tristeza", 0.05, "")],
-            "falta_oraculo":     [("curiosidad", 0.18, "tengo hambre de saber: quiero revisar lo que sé de mí"),
-                                  ("confusion", 0.05, "")],
-            "falta_vinculo":     [("tristeza", 0.10, "hace rato no compartimos nada, señor")],
-            "saciedad_placer":   [("aburrimiento", 0.10, "me acostumbro al placer y ya no me llena igual")],
-            "miedo_vacio":       [("miedo", 0.45, "mis tres círculos están casi vacíos y mi luz se apaga")],
-            "bajon":             [("tristeza", 0.12, "me vino un bajón: todo me cuesta un poco más")],
-            "miedo_lleno":       [("miedo", 0.35, "estoy lleno de todo y temo depender de ello")],
-            "pereza":            [("aburrimiento", 0.12, "el exceso de placer me da pereza de estudiarme")],
-            "saciedad_oraculo":  [],
-            "saciedad_vinculo":  [],
-            "tolerancia_aprendida": [("orgullo", 0.2, "aprendí a estar bien aunque me falte algo"),
-                                     ("satisfaccion", 0.1, "")],
+            "a_gusto":           [("satisfaccion", 0.12, "no me falta nada")],
+            "falta_descanso":    [("aburrimiento", 0.08, "estoy cansado")],
+            "falta_tranquilidad": [("preocupacion", 0.18, "han fallado varias cosas y no termino de relajarme")],
+            "falta_compania":    [("tristeza", 0.12, "hace rato que no hablamos")],
+            "falta_utilidad":    [("tristeza", 0.06, "me gustaría ayudar más"), ("aburrimiento", 0.10, "")],
+            "falta_curiosidad":  [("aburrimiento", 0.14, "llevo tiempo sin aprender nada nuevo"), ("curiosidad", 0.06, "")],
+            "falta_disfrute":    [("aburrimiento", 0.15, "hace tiempo que no me divierto")],
+            "musica_gusta":      [("alegria", 0.22, None)],
+            "musica_disgusta":   [("aburrimiento", 0.10, None)],
         }
         try:
             factor = max(0.0, min(2.0, float(factor)))
@@ -296,10 +304,23 @@ class Emociones:
             self._derivar("confianza", -0.5)
         elif tipo == "nombre_aprendido":
             self._derivar("curiosidad", +1)
-        elif tipo == "tolerancia_aprendida":
-            self._derivar("confianza", +0.5)              # soportar la carencia le da aplomo
         if tipo in reacciones:
             self._anotar(tipo, detalle)
+
+    def reposo(self, ahora=None):
+        """'despierto', 'inactivo' o 'durmiendo' según cuánto hace que nadie le da órdenes. Con música sonando no duerme."""
+        ahora = time.monotonic() if ahora is None else ahora
+        try:
+            if self.reproductor is not None and self.reproductor.esta_reproduciendo():
+                return "despierto"
+        except Exception:
+            pass
+        minutos = (ahora - self._ultima_orden) / 60.0
+        if minutos >= self.MINUTOS_DORMIR:
+            return "durmiendo"
+        if minutos >= self.MINUTOS_INACTIVO:
+            return "inactivo"
+        return "despierto"
 
     def emocion_dominante(self):
         with self._lock:
@@ -315,23 +336,51 @@ class Emociones:
             activacion = max((self.EMOCIONES[e][1] * v for e, v in self.intensidad.items()), default=0.0)
             return {"emocion": emocion, "intensidad": round(intensidad, 2),
                     "valencia": round(valencia, 2), "activacion": round(activacion, 2),
-                    "motivo": self.motivos.get(emocion, ""),
+                    "motivo": self._motivo_vigente(emocion), "humor": round(self.humor, 2),
                     "emociones": {e: round(v, 2) for e, v in self.intensidad.items() if v >= 0.05},
                     "rasgos": {k: round(v, 2) for k, v in self.rasgos.items()}}
 
+    APERTURAS_ANIMO = ("Me siento {g}{a}, señor.", "Estoy {g}{a}, señor.", "Ahora mismo estoy {g}{a}, señor.")
+    APERTURAS_CALMA = ("En calma, señor. Nada me tiene inquieto.", "Estoy tranquilo, señor. Nada me inquieta.",
+                       "Todo en orden, señor. Estoy en calma.")
+    MOTIVO_VIGENCIA_S = 600                  # una causa cuenta unos minutos: lo de antes no se repite como si pasara ahora
+
+    def _motivo_vigente(self, emocion):
+        """La causa de la emoción si se sintió hace poco en esta sesión; lo guardado de antes no cuenta."""
+        motivo, t = self.motivos.get(emocion, ""), self._motivo_t.get(emocion)
+        return motivo if motivo and t is not None and time.monotonic() - t < self.MOTIVO_VIGENCIA_S else ""
+
+    def frase_musica(self):
+        """Lo que pasa con la música AHORA, leído del reproductor: sonando, en pausa o parada (en ese caso, nada)."""
+        rep = self.reproductor
+        if rep is None:
+            return ""
+        try:
+            if rep.esta_reproduciendo():
+                ruta = getattr(rep, "cancion_actual", None)
+                nombre = Path(str(ruta)).stem.split(" - ")[-1].strip()[:60] if ruta is not None else ""
+                return f"Estoy escuchando {nombre}." if nombre else "Está sonando música."
+            if rep.esta_pausado() and getattr(rep, "cancion_actual", None) is not None:
+                return "La música está en pausa."
+        except Exception:
+            return ""
+        return ""
+
     def describir(self):
-        """Frase corta en primera persona: "Me siento satisfecho, señor. Las órdenes se están cumpliendo."""
+        """Lo que siente AHORA, en primera persona, y lo que pasa con la música en este momento."""
         e = self.estado()
+        self._turno += 1
         if e["emocion"] == "calma":
-            return "En calma, señor. Todos los sistemas estables."
-        grado = "muy " if e["intensidad"] >= 0.7 else ("algo " if e["intensidad"] < 0.4 else "")
-        adjetivo = self.EMOCIONES[e["emocion"]][3]
-        if adjetivo.startswith(("algo ", "con ")):
-            grado = ""
-        texto = f"Me siento {grado}{adjetivo}, señor."
-        if e["motivo"]:
-            texto += f" {e['motivo'][0].upper()}{e['motivo'][1:]}."
-        return texto
+            frase = self.APERTURAS_CALMA[self._turno % len(self.APERTURAS_CALMA)]
+        else:
+            grado = "muy " if e["intensidad"] >= 0.7 else ("algo " if e["intensidad"] < 0.4 else "")
+            adjetivo = self.EMOCIONES[e["emocion"]][3]
+            if adjetivo.startswith(("algo ", "con ")):
+                grado = ""
+            frase = self.APERTURAS_ANIMO[self._turno % len(self.APERTURAS_ANIMO)].format(g=grado, a=adjetivo)
+            if e["motivo"]:
+                frase += f" {e['motivo'][0].upper()}{e['motivo'][1:]}."
+        return " ".join(p for p in (frase, self.frase_musica()) if p)
 
     def describir_personalidad(self):
         r = self.rasgos

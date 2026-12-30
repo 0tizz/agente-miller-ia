@@ -1,31 +1,27 @@
 """MILLER · INICIATIVA: hablar por cuenta propia, siempre con permiso."""
 import json
-import os
 import random
 from utilidades.reloj import hora_12_de
 import re
 import threading
 import time
-import unicodedata
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from utilidades import seguridad
+from utilidades.servicio import Servicio
+try:
+    import configuracion
+except ImportError:
+    configuracion = None
+from utilidades.texto import sin_extension
+from utilidades.texto import limpio as _normalizar
 
 ALTA, MEDIA, BAJA = 3, 2, 1
 
 
-def _normalizar(texto):
-    texto = unicodedata.normalize("NFD", str(texto or "").lower())
-    texto = "".join(c for c in texto if unicodedata.category(c) != "Mn")
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9ñ ]+", " ", texto)).strip()
-
-
-def _sin_extension(nombre):
-    return re.sub(r"\.[A-Za-z0-9]{2,5}$", "", str(nombre or ""))
-
-
-class Iniciativa:
+class Iniciativa(Servicio):
+    NOMBRE, ESPERA_INICIAL = "Iniciativa", 5.0
     # Palabras de autorización / negación (la frase completa, sin "miller" ni "señor").
     _RE_AUTORIZA = re.compile(
         r"(?:si |claro |bien |ok |vale )?(?:adelante|diga|digame|dime|siga|sigue|hable|habla|hablame|"
@@ -40,9 +36,16 @@ class Iniciativa:
     FRASES_PERMISO = ("Permiso para hablar, señor.",)
     ESPERA_RESPUESTA_PREGUNTA = 90.0
     APERTURAS = ("Señor, ", "Informo, señor: ", "Novedad, señor: ", "Reporte: ")
+    # Si nadie contesta a «Permiso para hablar», retira la petición. Lo NORMAL espera cada vez más para volver a pedirla
+    # (15 min, 45 min, luego cada hora). Lo URGENTE (un reporte de prioridad ALTA: una descarga lista o fallida, pruebas
+    # fallidas, el disco lleno) INSISTE: vuelve a pedir la palabra cada INTERVALO_URGENTE (1 min) hasta que usted
+    # conteste. Lo que quería decir NUNCA se dice ni se escribe sin permiso.
+    PAUSA_MAXIMA = 3600.0
+    ESPERA_TRAS_NO = 1800.0
+    ESPERA_TRAS_NO_URGENTE = 300.0          # tras «ahora no», lo urgente vuelve a pedir la palabra a los 5 min                 # s tras un «ahora no» (también para lo urgente: antes volvía al minuto)
 
     def __init__(self, cerebro, ruta_estado=None, activa=True, intervalo_minimo=900.0,
-                 intervalo_urgente=60.0, silencio_previo=20.0, espera_autorizacion=25.0,
+                 intervalo_urgente=60.0, silencio_previo=20.0, espera_autorizacion=15.0,
                  intervalo_observacion=120.0, max_peticiones_hora=4, frases_permiso=None):
         self.cerebro = cerebro
         self.activa = bool(activa)
@@ -59,14 +62,16 @@ class Iniciativa:
         self._pendientes = []               # [{clave, texto, prioridad, creado}]
         self._ocupado = 0                   # órdenes en ejecución (contador anidable)
         self._esperando_desde = None        # instante en que se pidió permiso
+        self._sin_respuesta = 0             # peticiones seguidas que nadie contestó
+        self._caducada = False              # la última petición caducó sin respuesta (para que la cara deje de pedir)
+        self._pausa_hasta = 0.0             # no pide la palabra antes de esto
         self._ultima_actividad = time.monotonic()
         self._ultima_peticion = 0.0
         self._peticiones = []               # instantes de peticiones (límite por hora)
         self._ultima_descarga_vista = None
         self._estado = self._cargar_estado()
         self._linea_base_hecha = False
-        self._stop = threading.Event()
-        self._hilo = None
+        self._preparar_servicio()
 
     @property
     def emociones(self):
@@ -88,8 +93,8 @@ class Iniciativa:
         except Exception:
             return 1.0
 
-    def _factor_vinculo(self):
-        """Con el vínculo bajo y ganas de compartir, pide la palabra antes (nunca sin permiso)."""
+    def _factor_necesidades(self):
+        """Si echa de menos hablar, pide la palabra antes; si está cansado, menos (nunca sin permiso)."""
         necesidades = getattr(self.cerebro, "necesidades", None)
         try:
             return float(necesidades.factor_iniciativa()) if necesidades is not None else 1.0
@@ -122,29 +127,14 @@ class Iniciativa:
             print(f"[INICIATIVA] No se pudo guardar el estado: {error}")
 
     def iniciar(self):
-        if self._hilo and self._hilo.is_alive():
-            return True
-        self._stop.clear()
-        self._hilo = threading.Thread(target=self._bucle, daemon=True, name="MILLER-Iniciativa")
-        self._hilo.start()
-        return True
+        return self._arrancar_servicio(self.intervalo_observacion)
 
     def detener(self):
-        self._stop.set()
-        hilo, self._hilo = self._hilo, None
-        if hilo is not None and hilo.is_alive() and hilo is not threading.current_thread():
-            hilo.join(timeout=3.0)
+        self._parar_servicio()
         self._guardar_estado()
 
-    def _bucle(self):
-        if self._stop.wait(5.0):
-            return
-        while not self._stop.is_set():
-            try:
-                self.observar()
-            except Exception as error:
-                print(f"[INICIATIVA] Error observando: {error}")
-            self._stop.wait(self.intervalo_observacion)
+    def _vuelta(self):
+        self.observar()
 
     @contextmanager
     def ocupado(self):
@@ -194,9 +184,11 @@ class Iniciativa:
             return "malo"
         return "bueno" if cls._RE_BUENO.search(texto or "") else "neutro"
 
-    def agregar(self, clave, texto, prioridad=MEDIA, una_vez=True, tono=None, adjunto=None):
+    def agregar(self, clave, texto, prioridad=MEDIA, una_vez=True, tono=None, adjunto=None, vence=None, accion=None):
         """Añade algo que MILLER quiere decir. una_vez: no se repite nunca (clave guardada).
-        adjunto: texto que se escribe en la TERMINAL junto con la frase, en el momento en que MILLER la dice."""
+        adjunto: texto que se escribe en la TERMINAL junto con la frase, en el momento en que MILLER la dice.
+        vence: instante (time.time()) en que deja de tener sentido decirlo (una rutina pasada su hora); se retira solo.
+        accion: lo que MILLER ofrece hacer al decirlo ({"tipo": "rutina", "orden": …}); solo lo hace si usted dice sí."""
         texto = str(texto or "").strip()
         tono = tono or self.clasificar_tono(texto)
         if not texto:
@@ -208,12 +200,19 @@ class Iniciativa:
                 return False
             self._pendientes.append({"clave": clave, "texto": texto, "prioridad": int(prioridad),
                                      "creado": time.time(), "una_vez": una_vez, "tono": tono,
-                                     "adjunto": adjunto})
+                                     "adjunto": adjunto, "vence": vence, "accion": accion})
             self._pendientes.sort(key=lambda p: (-p["prioridad"], p["creado"]))
             del self._pendientes[12:]
         return True
 
+    def _quitar_vencidos(self):
+        """Lo que ya no tiene sentido decir (una rutina cuya hora pasó) se retira sin decirlo."""
+        ahora = time.time()
+        with self._lock:
+            self._pendientes = [p for p in self._pendientes if not p.get("vence") or p["vence"] > ahora]
+
     def pendientes(self):
+        self._quitar_vencidos()
         with self._lock:
             return [dict(p) for p in self._pendientes]
 
@@ -227,23 +226,57 @@ class Iniciativa:
             if self._esperando_desde is None:
                 return False
             if time.monotonic() - self._esperando_desde > self.espera_autorizacion:
-                self._esperando_desde = None          # sin respuesta: se guarda para más tarde
+                self._sin_contestar()
                 return False
             return True
+
+    def _sin_contestar(self):
+        """Pidió la palabra y nadie contestó (usted no está o está ocupado). No insiste: retira la petición y espera cada
+        vez más para volver a pedirla (15 min, 45 min, luego cada hora). El asunto sigue guardado: solo se dice con
+        permiso, nunca por otro camino."""
+        with self._lock:
+            self._esperando_desde = None
+            self._caducada = True
+            self._sin_respuesta += 1
+            if self._hay_urgente():                           # un suceso urgente: insiste, siempre pidiendo permiso
+                self._pausa_hasta = time.monotonic() + self.intervalo_urgente
+                return
+            base = max(self.intervalo_minimo, 600.0)
+            self._pausa_hasta = time.monotonic() + min(self.PAUSA_MAXIMA, base * (3 ** (self._sin_respuesta - 1)))
+
+    def _hay_urgente(self):
+        self._quitar_vencidos()
+        with self._lock:
+            return bool(self._pendientes) and self._pendientes[0]["prioridad"] >= ALTA
+
+    def tomar_caducada(self):
+        """True una sola vez cuando la petición de permiso expiró sin respuesta (para que la cara deje de pedir)."""
+        with self._lock:
+            if self._esperando_desde is not None and time.monotonic() - self._esperando_desde > self.espera_autorizacion:
+                self._sin_contestar()
+            caduco, self._caducada = self._caducada, False
+        return caduco
 
     def debe_pedir_permiso(self):
         if not self.activa:
             return False
+        descanso = getattr(self.cerebro, "descanso", None)
+        try:
+            if descanso is not None and descanso.en_reposo():       # usted duerme (o eso parece): MILLER calla
+                return False
+        except Exception:
+            pass
+        self._quitar_vencidos()
         with self._lock:
             if self._ocupado or not self._pendientes or self._esperando_desde is not None:
                 return False
             ahora = time.monotonic()
-            if ahora - self._ultima_actividad < self.silencio_previo:
+            if ahora - self._ultima_actividad < self.silencio_previo or ahora < self._pausa_hasta:
                 return False
             urgente = self._pendientes[0]["prioridad"] >= ALTA
             # Las emociones y la personalidad dan más o menos ganas de hablar (nunca sin permiso).
             intervalo = self.intervalo_urgente if urgente else (self.intervalo_minimo * self._factor_emocional()
-                                                                 * self._factor_vinculo())
+                                                                 * self._factor_necesidades())
             if ahora - self._ultima_peticion < intervalo:
                 return False
             self._peticiones = [t for t in self._peticiones if ahora - t < 3600]
@@ -269,22 +302,34 @@ class Iniciativa:
             return "deniega"
         if self._RE_AUTORIZA.fullmatch(t):
             return "autoriza"
+        # Cualquier sí o no dicho como se habla («sisas», «claro», «de una», «hágale», «mejor luego»), siempre que no
+        # venga con otra cosa detrás (eso sería una orden y la orden manda).
+        from cerebro.respuestas import entender
+        r = entender(texto)
+        if r.clase and len(r.resto.split()) <= 2:
+            return "autoriza" if r.clase == "si" else "deniega"
         return None
 
     def retirar_peticion(self):
-        """Llegó otra orden: la orden manda y el asunto queda para más tarde."""
+        """Llegó otra orden: la orden manda y el asunto queda para más tarde (usted está ahí: no cuenta como ignorado)."""
         with self._lock:
             self._esperando_desde = None
+            self._sin_respuesta = 0
 
     def posponer(self):
+        """«Ahora no»: lo normal, media hora sin pedir la palabra; lo urgente, 5 minutos."""
         with self._lock:
             self._esperando_desde = None
-            self._ultima_peticion = time.monotonic()
+            self._sin_respuesta = 0
+            ahora = time.monotonic()
+            self._ultima_peticion = ahora
+            self._pausa_hasta = ahora + (self.ESPERA_TRAS_NO_URGENTE if self._hay_urgente() else self.ESPERA_TRAS_NO)
         self._sentir("permiso_denegado")
         return random.choice(("Entendido, señor. Queda para más tarde.", "Recibido. Lo informo después.",
                               "Afirmativo. En espera."))
 
     def _sacar(self):
+        self._quitar_vencidos()
         with self._lock:
             if not self._pendientes:
                 return None
@@ -311,32 +356,50 @@ class Iniciativa:
         with self._lock:
             con_permiso = self._esperando_desde is not None
             self._esperando_desde = None
+            self._sin_respuesta = 0
         if con_permiso:
             self._sentir("permiso_concedido")
-        partes = []
+        partes, ofrecida = [], None
         for _ in range(max(1, maximo)):
             asunto = self._sacar()
             if not asunto:
                 break
             if asunto.get("adjunto"):
                 self._adjunto_entregado = asunto["adjunto"]
+            if asunto.get("accion") and ofrecida is None:
+                ofrecida = asunto["accion"]
             partes.append(self._formular(asunto["texto"], asunto.get("tono") or self.clasificar_tono(asunto["texto"]))
                           if not partes else asunto["texto"][0].upper() + asunto["texto"][1:])
         self._guardar_estado()
         if not partes:
             return "Sin novedades, señor."
         necesidades = getattr(self.cerebro, "necesidades", None)
-        if necesidades is not None:                 # compartir con usted recarga el vínculo
+        if necesidades is not None:                 # contarle algo también es compañía
             try:
                 necesidades.compartio(len(partes))
             except Exception:
                 pass
         restantes = len(self.pendientes())
+        texto = " ".join(p if p.endswith((".", "?", "!")) else p + "." for p in partes)
+        if ofrecida is not None:
+            self._ofrecer(ofrecida, texto)
+            return texto + (f" Hay {restantes} más." if restantes else "")     # termina en la pregunta: espera su sí
         cierre = f" Hay {restantes} más." if restantes else " Fin del reporte."
-        return " ".join(p if p.endswith((".", "?", "!")) else p + "." for p in partes) + cierre
+        return texto + cierre
+
+    def _ofrecer(self, accion, texto):
+        """Deja la pregunta («¿Lo hago?») esperando su sí o su no. El tiempo cuenta desde que MILLER acaba de hablar."""
+        pedir = getattr(self.cerebro, "pedir_confirmacion", None)
+        if not callable(pedir):
+            return
+        espera = float(getattr(configuracion, "RESPUESTA_ESPERA_S", 15)) if configuracion else 15.0
+        try:
+            pedir(dict(accion), espera + .45 * len(str(texto).split()))
+        except Exception as error:
+            print(f"[INICIATIVA] No pude dejar la pregunta: {error}")
 
     def adjunto_terminal(self):
-        """Texto para la terminal que acompaña a lo último que MILLER dijo (la clave BOY). Se consume una vez."""
+        """Texto para la terminal que acompaña a lo último que MILLER dijo. Se consume una vez."""
         with self._lock:
             texto = getattr(self, "_adjunto_entregado", None)
             self._adjunto_entregado = None
@@ -354,8 +417,9 @@ class Iniciativa:
         """Revisa todo lo que MILLER sabe y anota lo que merece la pena contar."""
         primera = not self._linea_base_hecha
         for fuente in (self._observar_supervisor, self._observar_descarga, self._observar_pruebas,
-                       self._observar_aprendizaje, self._observar_emociones, self._observar_vinculo,
-                       self._observar_conexiones, self._observar_disco):
+                       self._observar_aprendizaje, self._observar_emociones, self._observar_necesidades,
+                       self._observar_conexiones, self._observar_disco, self._observar_rutinas,
+                       self._observar_prevision, self._observar_contexto):
             try:
                 fuente(primera)
             except Exception as error:
@@ -377,20 +441,30 @@ class Iniciativa:
                 self._estado["cuarentena_vista"].append(e.get("id"))
         if nuevas and not primera:
             self._sentir("cuarentena", len(nuevas))
-            nombres = [_sin_extension(e.get("nombre")) for e in nuevas]
+            nombres = [sin_extension(e.get("nombre")) for e in nuevas]
             lista = ", ".join(nombres[:3]) + (f" y {len(nombres) - 3} más" if len(nombres) > 3 else "")
             self.agregar(f"cuarentena:{nuevas[-1].get('id')}",
                          f"{len(nuevas)} {'archivo dañado' if len(nuevas) == 1 else 'archivos dañados'} a cuarentena: {lista}.",
                          MEDIA, tono="malo")
         hoy = datetime.now().strftime("%Y-%m-%d")
-        for p in supervisor.plan_eliminacion():
+        rotas = (supervisor.obtener_informe() or {}).get("sin_arreglo") or []
+        if rotas and not primera:
+            titulo = sin_extension(rotas[0])
+            self.agregar(f"sin_arreglo:{rotas[0]}", f"{titulo} está dañada y no pude salvarla. Para bajarla otra vez diga: descarga {titulo}.",
+                         MEDIA, tono="malo")
+        automatica = getattr(getattr(supervisor, "cfg", None), "eliminacion_automatica", True)
+        vencidos = supervisor.vencidos() if hasattr(supervisor, "vencidos") else []
+        if vencidos and not automatica:
+            self.agregar(f"vencidos:{hoy}", f"{len(vencidos)} {'archivo cumplió' if len(vencidos) == 1 else 'archivos cumplieron'} su plazo "
+                         "en la papelera. No borro nada sin su permiso: ábrala y confírmelo.", BAJA, tono="neutro")
+        for p in supervisor.plan_eliminacion() if automatica else ():
             dias = p.get("dias_restantes")
             if dias is not None and dias < 2:
                 cuando = "hoy" if dias < 1 else "mañana"
                 donde = "la papelera" if p.get("categoria") == "papelera" else "la cuarentena"
                 if self.agregar(f"eliminacion:{p.get('id')}:{hoy}",
-                             f"{_sin_extension(p.get('nombre'))} se elimina {cuando} de {donde}. "
-                             f"Para conservarla: restaura {_sin_extension(p.get('nombre'))}.", MEDIA, tono="malo"):
+                             f"{sin_extension(p.get('nombre'))} se elimina {cuando} de {donde}. "
+                             f"Para conservarla: restaura {sin_extension(p.get('nombre'))}.", MEDIA, tono="malo"):
                     self._sentir("eliminacion_cerca", p.get("nombre"))
                 break
 
@@ -451,7 +525,7 @@ class Iniciativa:
         except Exception:
             pass
         if favorita and favorita[1] >= 3 and not sonando:
-            nombre = _sin_extension(favorita[0])
+            nombre = sin_extension(favorita[0])
             self.agregar(f"favorita:{hoy}", f"su canción más pedida: {nombre}.", BAJA, tono="neutro")
         clave_rec = f"recomendacion:{hoy}"
         ya_decidida = clave_rec in self._estado["dichos"] or any(p["clave"] == clave_rec for p in self.pendientes())
@@ -460,7 +534,7 @@ class Iniciativa:
                 recomendadas = rep.recomendar_canciones(limite=1)
                 if recomendadas:
                     r = recomendadas[0]
-                    nombre = _sin_extension(getattr(r, "name", None) or (r.get("nombre") if isinstance(r, dict) else r))
+                    nombre = sin_extension(getattr(r, "name", None) or (r.get("nombre") if isinstance(r, dict) else r))
                     self.agregar(f"recomendacion:{hoy}", f"le recomiendo {nombre}.", BAJA, tono="bueno")
             except Exception:
                 pass
@@ -472,14 +546,7 @@ class Iniciativa:
         if volumen is not None and (musica.get("volumen") or {}).get("muestras", 0) >= 5:
             self.agregar(f"volumen_preferido:{round(volumen / 10)}",
                          f"su volumen preferido: {round(volumen)} %.", BAJA, tono="neutro")
-        # 3b. Rutinas: la misma orden a esta hora en 3 o más días; se ofrece (con permiso), nunca se ejecuta sola.
-        try:
-            rutinas = memoria.patrones_rutina() if hasattr(memoria, "patrones_rutina") else []
-        except Exception:
-            rutinas = []
-        for r in rutinas[:1]:
-            self.agregar(f"rutina:{r['intencion']}:{r['hora']}:{hoy}",
-                         f"a esta hora suele pedirme «{r['frase']}». Si lo desea, dígalo y lo hago.", BAJA, tono="neutro")
+        # 3b. Las rutinas las ofrece _observar_rutinas (a su hora, con permiso y solo si dice que sí).
         # 4. Recuerdos guardados.
         try:
             recuerdos = memoria.obtener_recuerdos() or []
@@ -542,19 +609,107 @@ class Iniciativa:
                          f"el disco vuelve a tener espacio libre, {libre:.1f} gigas.",
                          BAJA, tono="neutro")
 
-    def _observar_vinculo(self, primera):
-        """Si el orbe busca el vínculo y no tiene nada que contar, quiere compartir cómo está (con permiso)."""
-        necesidades = getattr(self.cerebro, "necesidades", None)
-        if necesidades is None or primera or self.pendientes():
+    # Cómo ofrece cada rutina. Lo que no está aquí: «a esta hora suele pedirme «<frase>». ¿Lo hago?».
+    OFERTAS = {"NOTICIAS": "las noticias. ¿Se las doy?", "CLIMA": "el clima. ¿Se lo digo?",
+               "PONER_FAVORITAS": "sus favoritas. ¿Las pongo?", "LISTA_SEGURA": "una lista de las que no salta. ¿La armo?"}
+    CUANDO = {"a diario": "a esta hora", "entre semana": "entre semana, a esta hora",
+              "el fin de semana": "los fines de semana, a esta hora"}
+
+    def _texto_rutina(self, r):
+        oferta = self.OFERTAS.get(r["intencion"]) or f"«{r['frase']}». ¿Lo hago?"
+        return f"{self.CUANDO.get(r.get('tipo'), 'a esta hora')} suele pedirme {oferta}"
+
+    def _observar_rutinas(self, primera):
+        """Lo que usted suele pedir a esta hora: MILLER se adelanta y lo ofrece. Pide permiso para hablar y solo lo hace
+        si usted dice que sí. Si usted lo hace antes por su cuenta, o pasa su hora, la oferta se retira sin decirla.
+        Las noticias las deja preparadas unos minutos antes para darlas al instante."""
+        memoria = getattr(self.cerebro, "memoria", None)
+        if memoria is None or not callable(getattr(memoria, "patrones_rutina", None)):
+            return
+        ahora = datetime.now()
+        try:
+            rutinas = [r for r in memoria.patrones_rutina(ahora) if r["intencion"] != "RUTINA_MATUTINA"]
+            preparar = memoria.rutinas_para_preparar(ahora) if hasattr(memoria, "rutinas_para_preparar") else []
+        except Exception as error:
+            print(f"[INICIATIVA] Rutinas: {error}")
+            return
+        vigentes = set()
+        for r in rutinas[:2]:
+            clave = f"rutina:{r['clave']}:{ahora:%Y-%m-%d}"
+            vigentes.add(clave)
+            self.agregar(clave, self._texto_rutina(r), MEDIA, tono="neutro", vence=r.get("vence"),
+                         accion={"tipo": "rutina", "orden": r["frase"], "intencion": r["intencion"], "clave": r["clave"]})
+        with self._lock:                         # lo que ya hizo usted, o cuya hora pasó, no se ofrece
+            self._pendientes = [p for p in self._pendientes
+                                if not str(p["clave"]).startswith("rutina:") or p["clave"] in vigentes]
+        for r in preparar:
+            self._preparar_rutina(r)
+
+    def _preparar_rutina(self, r):
+        """Deja listo antes lo que se pueda: las noticias se descargan en segundo plano unos minutos antes."""
+        if r.get("intencion") != "NOTICIAS":
+            return
+        hoy = datetime.now().strftime("%Y-%m-%d")
+        if self.__dict__.get("_preparada") == (r["clave"], hoy):
+            return
+        self._preparada = (r["clave"], hoy)
+        rutina = getattr(self._comandos(), "rutina", None)
+        noticias = getattr(rutina, "noticias", None)
+        if noticias is None or not callable(getattr(noticias, "preparar", None)):
+            return
+        threading.Thread(target=noticias.preparar, daemon=True, name="MILLER-PrepararNoticias").start()
+
+    def retirar(self, prefijo):
+        """Quita, sin decirlos, los asuntos pendientes cuya clave empieza por «prefijo» (ya no tienen sentido)."""
+        with self._lock:
+            self._pendientes = [p for p in self._pendientes if not str(p["clave"]).startswith(prefijo)]
+
+    def _observar_contexto(self, primera):
+        """La conversación se está llenando (cerebro/ventana_contexto.py): antes de que se llene, MILLER pide permiso para
+        avisar, y ofrece limpiar el chat (solo si usted dice que sí). Una vez por llenado; al limpiar se retira."""
+        ventana = getattr(self.cerebro, "ventana_contexto", None)
+        if ventana is None or primera:
+            return
+        e = ventana.estado()
+        ciclo = e["compactaciones"]
+        if e["nivel"] == "normal":
+            return
+        if e["nivel"] == "lleno":                # lleno: lo pide el Chat con su botón; el aviso «casi lleno» sobra
+            self.retirar("contexto:aviso")
+            return
+        if self.__dict__.get("_contexto_avisado") == ciclo:
+            return
+        self._contexto_avisado = ciclo
+        self.agregar(f"contexto:aviso:{ciclo}",
+                     f"la conversación va por el {e['porcentaje']} % de su capacidad. Cuando se llene le pediré limpiar "
+                     "el chat; guardaré un resumen para seguir con lo que hablamos. ¿Lo limpio ya?",
+                     MEDIA, una_vez=False, tono="neutro", accion={"tipo": "limpiar_chat"})
+
+    def _observar_prevision(self, primera):
+        """Lo que se ve venir en el equipo y la biblioteca (disco que se llena, batería gastada, audios que pueden
+        fallar): utilidades/prevision.py mide y calcula; aquí solo se convierte en asuntos (con permiso)."""
+        prevision = getattr(self._comandos(), "prevision", None)
+        if prevision is None:
             return
         try:
-            if not necesidades.buscando_vinculo() or necesidades.niveles["vinculo"] >= 0.6:
-                return
-            hora = datetime.now().strftime("%Y-%m-%d-%H")
-            texto = necesidades.describir()
-            self.agregar(f"vinculo:{hora}", "quería compartir con usted cómo estoy. " + texto, BAJA, tono="neutro")
-        except Exception:
-            pass
+            prevision.muestrear()
+            avisos = prevision.avisos()
+        except Exception as error:
+            print(f"[INICIATIVA] Previsión: {error}")
+            return
+        for a in avisos:
+            self.agregar(a["clave"], a["texto"], {"alta": ALTA, "media": MEDIA}.get(a.get("prioridad"), BAJA),
+                         tono=a.get("tono", "neutro"))
+
+    def _observar_necesidades(self, primera):
+        """Si le falta compañía, aprender o pasarlo bien y no tiene nada más que contar, lo dice (con permiso, cada tres horas)."""
+        necesidades = getattr(self.cerebro, "necesidades", None)
+        ahora = datetime.now()
+        if necesidades is None or primera or self.pendientes() or not 8 <= ahora.hour < 22:
+            return
+        deseo = necesidades.deseo_de_hablar()
+        if deseo:
+            self.agregar(f"necesidad:{deseo[0]}:{ahora:%Y-%m-%d}-{ahora.hour // 3}", deseo[1], BAJA, tono="neutro")
 
     def _observar_emociones(self, primera):
         """Cuando una emoción es fuerte y tiene motivo, MILLER quiere expresarla (con permiso)."""

@@ -88,8 +88,12 @@ rep2.cerrar() if hasattr(rep2, "cerrar") else None
 
 print("4. principal.py la arranca justo después de abrir la ventana")
 fuente = (RAIZ / "principal.py").read_text(encoding="utf-8")
-i, j = fuente.find("abrir_interfaz(cerebro)\n    iniciar_musica(cerebro)"), fuente.find("def iniciar_musica")
-comprobar(i > 0 and j > 0, "el orden es: abrir la ventana -> continuar la música")
+# Dentro de main(): primero se abre la ventana y después se continúa la música (aunque haya código entre medias).
+# La ventana se abre con la pantalla de carga y MILLER se muestra en conectar_interfaz (antes, abrir_interfaz).
+inicio_main = fuente.find("\ndef main():")
+i = max(fuente.find("\n    conectar_interfaz(cerebro", inicio_main), fuente.find("\n    abrir_interfaz(cerebro)", inicio_main))
+k = fuente.find("\n    iniciar_musica(cerebro)", inicio_main)
+comprobar(i > 0 and k > i, "el orden es: abrir la ventana -> continuar la música")
 comandos = (RAIZ / "cerebro" / "comandos.py").read_text(encoding="utf-8")
 comprobar("restaurar_pista=not" in comandos, "Comandos no suelta la música al crearse")
 

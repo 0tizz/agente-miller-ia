@@ -1,11 +1,11 @@
 """MILLER · Nivel de la batería del equipo (Windows: GetSystemPowerStatus; Linux: /sys). Sin librerías extra."""
-import os
 from pathlib import Path
+from utilidades import plataforma
 
 
 def estado():
     """{'porcentaje': int|None, 'cargando': bool|None, 'enchufado': bool|None, 'minutos': int|None, 'hay_bateria': bool}"""
-    if os.name == "nt":
+    if plataforma.ES_WINDOWS:
         try:
             import ctypes
 
@@ -35,6 +35,77 @@ def estado():
     except OSError:
         pass
     return {"hay_bateria": False}
+
+
+_salud_cache = {"t": -1e9, "valor": None}
+SALUD_VIGENCIA_S = 3600.0          # la salud de la batería cambia en meses: se lee como mucho una vez por hora
+
+
+def _leer_entero(ruta):
+    try:
+        return int(Path(ruta).read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _salud_linux(base=Path("/sys/class/power_supply")):
+    try:
+        carpetas = list(base.iterdir())
+    except OSError:
+        return None
+    for d in carpetas:
+        try:
+            if (d / "type").read_text().strip() != "Battery":
+                continue
+        except OSError:
+            continue
+        for lleno, diseno in (("energy_full", "energy_full_design"), ("charge_full", "charge_full_design")):
+            actual, original = _leer_entero(d / lleno), _leer_entero(d / diseno)
+            if actual and original and original > 0:
+                ciclos = _leer_entero(d / "cycle_count")
+                return {"salud": round(min(100.0, 100.0 * actual / original), 1), "ciclos": ciclos or None}
+    return None
+
+
+def _salud_windows():
+    """Capacidad de diseño y actual por WMI (root/wmi), con PowerShell sin ventana ni shell."""
+    import subprocess
+    try:
+        from utilidades.formatos import opciones_proceso
+        extra = opciones_proceso()
+    except Exception:
+        extra = {}
+    orden = ("$f=(Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity -ErrorAction Stop)"
+             "|Select-Object -First 1 -ExpandProperty FullChargedCapacity;"
+             "$d=(Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData -ErrorAction Stop)"
+             "|Select-Object -First 1 -ExpandProperty DesignedCapacity;"
+             "$c=(Get-CimInstance -Namespace root/wmi -ClassName BatteryCycleCount -ErrorAction SilentlyContinue)"
+             "|Select-Object -First 1 -ExpandProperty CycleCount;"
+             "Write-Output \"$f;$d;$c\"")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", orden], capture_output=True,
+                           text=True, timeout=15, stdin=subprocess.DEVNULL, **extra)
+        partes = (r.stdout or "").strip().split(";")
+        actual, original = int(partes[0]), int(partes[1])
+        ciclos = int(partes[2]) if len(partes) > 2 and partes[2].strip().isdigit() else None
+    except Exception:
+        return None
+    if original <= 0 or actual <= 0:
+        return None
+    return {"salud": round(min(100.0, 100.0 * actual / original), 1), "ciclos": ciclos or None}
+
+
+def salud(forzar=False):
+    """Cuánto conserva la batería de su capacidad original: {'salud': % , 'ciclos': n|None}, o None si no hay batería o
+    el equipo no lo dice. Se guarda una hora."""
+    import time
+    if not forzar and time.monotonic() - _salud_cache["t"] < SALUD_VIGENCIA_S:
+        return _salud_cache["valor"]
+    valor = None
+    if estado().get("hay_bateria"):
+        valor = _salud_windows() if plataforma.ES_WINDOWS else _salud_linux()
+    _salud_cache.update(t=time.monotonic(), valor=valor)
+    return valor
 
 
 def describir(e=None):

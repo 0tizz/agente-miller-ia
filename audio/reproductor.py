@@ -1,25 +1,55 @@
 """MILLER · Reproductor de audio 3.6."""
 from pathlib import Path
 from difflib import SequenceMatcher
-from collections import Counter
-import json, math, os, random, re, threading, time, unicodedata
+from collections import Counter, deque
+import json, math, os, random, re, threading, time
 import pygame
-from functools import lru_cache
 from .fade_controller import FadeController
+from . import sonido
+from . import prediccion
+try:
+    import configuracion
+except ImportError:                                   # pruebas sueltas del reproductor
+    configuracion = None
+from utilidades import texto as texto_comun
+from utilidades.formatos import REPRODUCIBLES, buscar_ffmpeg, opciones_proceso
 try:
     from utilidades import seguridad
 except Exception:
     seguridad = None
 class Reproductor:
-    EXTENSIONES_AUDIO = {".mp3", ".wav", ".ogg", ".flac"}
+    EXTENSIONES_AUDIO = REPRODUCIBLES          # audio/formatos.py: el mismo criterio que el supervisor y la subida
     VOLUMEN_MINIMO, VOLUMEN_MAXIMO, VOLUMEN_INICIAL = 0.0, 1.0, 0.8
     INCREMENTO_VOLUMEN = 0.10
     MAX_HISTORIAL, CANCIONES_RECIENTES_A_EVITAR = 20, 5
     INTERVALO_MONITOR, UMBRAL_BUSQUEDA_APROXIMADA = 0.25, 0.45
     DURACION_FADE_IN, DURACION_FADE_OUT = 2.0, 1.2
+    # Cuando usted cambia o detiene la canción, el fundido de salida es corto: MILLER responde sin hacerle esperar.
+    # (El de entrada va siempre en segundo plano.)
+    DURACION_FADE_OUT_ORDEN = 0.5
     DURACION_FADE_VOLUMEN = 0.9          # subir / bajar volumen con fundido
     VERSION_MEMORIA_MUSICAL, MAX_CANCIONES_RECIENTES = 4, 50
     ENTRADAS_RED, NEURONAS_OCULTAS = 8, 12
+    ENTRADAS_SONIDO, NEURONAS_SONIDO = 15, 8         # red del sonido: 4 rasgos + hora (2) + fin de semana + 8 cruces
+    MAX_TRANSICIONES_CANCIONES, MAX_TRANSICIONES_ARTISTAS = 3000, 1500
+    VENTANA_ACIERTO = 200                            # el acierto se mide sobre las últimas tantas escuchas
+    # Lo que enseña cada cosa que usted hace: (objetivo de la red, confianza). Un salto pesa según cuánto la oyó.
+    # Cómo se saltó (lo clasifica _clase_de_salto por la parte que oyó):
+    #   salto_temprano = al principio (no le apetecía o no le gusta) · salto = a medias · salto_tardio = casi al final
+    #   (le gustaba; solo quería otra) · terminada = completa · salto_cansancio = al principio, pero es una que suele
+    #   terminar y ha sonado mucho estos días: está cansado de ella, no es que no le guste (la deja descansar).
+    OBJETIVOS = {"terminada": (.88, 1), "reproduccion": (.58, .25), "salto": (.12, .8), "salto_temprano": (.04, 1),
+                 "salto_tardio": (.45, .3), "salto_cansancio": (.55, .2), "interrupcion": (.32, .35), "me gusta": (.98, 1),
+                 "like": (.98, 1),
+                 "favorita": (.98, 1), "favorito": (.98, 1), "no me gusta": (.02, 1), "dislike": (.02, 1), "rechazo": (.02, 1)}
+    ETIQUETAS_ACIERTO = {"terminada": 1, "salto": 0, "salto_temprano": 0}    # lo que sirve para medir si acierta
+    PESO_TRANSICION = {"terminada": (1, 0), "salto_tardio": (.3, 0), "salto": (0, .7), "salto_temprano": (0, 1),
+                       "salto_cansancio": (0, .3)}
+    NOMBRE_SALTO = {"salto_temprano": "al principio", "salto": "a medias", "salto_tardio": "casi al final",
+                    "salto_cansancio": "por cansancio", "terminada": "completa"}
+    DESCANSO_CANSANCIO_S = 2 * 86400        # una canción de la que está cansado descansa 2 días
+    RACHA_S = 600                           # saltos seguidos dentro de 10 min: no le apetece ese estilo ahora
+    APARTADA_SALTOS = 3                     # saltada al principio 3 veces sin terminarla nunca: no la pone solo
     TASA_APRENDIZAJE, DECAY_ADAM, DECAY_ADAM_CUADRADO, EPSILON_ADAM = 0.008, 0.9, 0.999, 1e-8
     ESPERA_COPIA_INICIO = 3.0                    # al empezar una canción cuya copia ecualizada aún se crea (máx. s)
 
@@ -46,12 +76,22 @@ class Reproductor:
         self.fuente_actual = None                # archivo que suena de verdad (original o copia ecualizada)
         self._cambios_pedidos = set()            # canciones cuyo cambio de ecualización pidió el usuario
         self._restaurar_pista_al_crear = bool(restaurar_pista)
+        self._ganancia = 1.0                     # nivelado: factor de la canción que suena (1 = tal cual)
+        self._salida = None                      # crossfade: (canción, desde s, PCM, formato) preparado para su final
+        self._preparando_salida = None
+        self._anticipado = None                  # canción cuyo final ya se adelantó (no se repite)
+        self._fin_natural = False                # el cambio de canción lo pidió el final, no usted
+        self._canal_salida = None
+        self._racha = deque()                    # (instante, canción) de los saltos seguidos recientes
+        self.motivo = None                       # por qué eligió la canción que suena (la última elegida por él)
+        self.ultimo_salto = None                 # (nombre, forma) del último salto
         self._inicializar_audio()
-        self.fade_controller = FadeController(pygame.mixer.music.get_volume, pygame.mixer.music.set_volume)
+        self.fade_controller = FadeController(self._leer_volumen, self._poner_volumen)
         self.actualizar_lista()
         self._restaurar_estado()
         if self.inicializado:
             self._iniciar_monitor()
+            self._iniciar_analisis()
     @staticmethod
     def _numero(valor, defecto=0.0):
         try:
@@ -60,9 +100,9 @@ class Reproductor:
         except (TypeError, ValueError):
             return defecto
     @classmethod
-    def _modelo_nuevo(cls):
-        rng = random.Random(7341)
-        h, n = cls.NEURONAS_OCULTAS, cls.ENTRADAS_RED
+    def _modelo_nuevo(cls, n=None, h=None, semilla=7341):
+        rng = random.Random(semilla)
+        h, n = h or cls.NEURONAS_OCULTAS, n or cls.ENTRADAS_RED
         return {
             "arquitectura": [n, h, 1],
             "wi": [[rng.uniform(-.18, .18) for _ in range(n)] for _ in range(h)],
@@ -83,12 +123,18 @@ class Reproductor:
             "artistas": {}, "generos": {}, "recientes": [],
             "preferencias": {"likes": 0, "dislikes": 0}, "sesiones": 0,
             "modelo": self._modelo_nuevo(), "estado_reproductor": {},
+            "modelo_sonido": self._modelo_sonido_nuevo(), "sonido": {},
+            "transiciones": {"canciones": {}, "artistas": {}}, "acierto": {},
+            "modelo_salto": prediccion.nuevo(),
             "actualizada": time.time()
         }
     @classmethod
-    def _modelo_valido(cls, m):
+    def _modelo_sonido_nuevo(cls):
+        return cls._modelo_nuevo(cls.ENTRADAS_SONIDO, cls.NEURONAS_SONIDO, 9157)
+    @classmethod
+    def _modelo_valido(cls, m, n=None, h=None):
         try:
-            h, n, a = cls.NEURONAS_OCULTAS, cls.ENTRADAS_RED, m["adam"]
+            h, n, a = h or cls.NEURONAS_OCULTAS, n or cls.ENTRADAS_RED, m["adam"]
             return (
                 len(m["wi"]) == h and all(len(r) == n for r in m["wi"])
                 and len(m["bh"]) == h and len(m["wo"]) == h
@@ -125,6 +171,17 @@ class Reproductor:
             base.pop("eventos", None)
             if not self._modelo_valido(base.get("modelo")):
                 base["modelo"] = self._modelo_nuevo()
+            if not self._modelo_valido(base.get("modelo_sonido"), self.ENTRADAS_SONIDO, self.NEURONAS_SONIDO):
+                base["modelo_sonido"] = self._modelo_sonido_nuevo()
+            if not prediccion.valido(base.get("modelo_salto")):
+                base["modelo_salto"] = prediccion.nuevo()
+            for k in ("sonido", "acierto"):
+                if not isinstance(base.get(k), dict):
+                    base[k] = {}
+            t = base.get("transiciones") if isinstance(base.get("transiciones"), dict) else {}
+            base["transiciones"] = {g: {k: v for k, v in (t.get(g) or {}).items()
+                                        if isinstance(v, list) and len(v) == 3 and all(isinstance(x, (int, float)) for x in v)}
+                                    for g in ("canciones", "artistas")}
             for r in base["canciones"].values():
                 if isinstance(r, dict):
                     r.pop("tokens", None)
@@ -208,17 +265,12 @@ class Reproductor:
                 return False
     @staticmethod
     def _clave_archivo(archivo):
-        try:
-            return str(Path(archivo).resolve()).casefold()
-        except (OSError, TypeError):
-            return str(archivo).casefold()
-    @staticmethod
-    @lru_cache(maxsize=4096)
-    def _texto_busqueda(texto):
-        s = unicodedata.normalize("NFKD", str(texto or "").casefold())
-        s = "".join(c for c in s if not unicodedata.combining(c))
-        return " ".join(re.sub(r"[_.()\[\]{}-]+", " ", s).split())
+        return texto_comun.clave_ruta(archivo)
+    _texto_busqueda = staticmethod(texto_comun.busqueda)
     def _metadatos_archivo(self, archivo):
+        if " - " in Path(archivo).stem:                       # nombre estándar: el artista va delante
+            return {"nombre": Path(archivo).stem,
+                    "artista_estimado": self._texto_busqueda(Path(archivo).stem.split(" - ")[0]) or "desconocido"}
         nombre = self._texto_busqueda(Path(archivo).stem)
         palabras = [p for p in nombre.split() if len(p) > 1]
         ignorar = {"official", "video", "audio", "lyrics", "letra", "visualizer", "remix", "live", "version", "hd", "4k"}
@@ -243,14 +295,14 @@ class Reproductor:
                 and not self._restaurar_pista_al_crear):
             self._pista_pendiente = (archivo, max(0.0, self._numero(e.get("posicion_segundos"))))
             try:
-                pygame.mixer.music.set_volume(0.0)
+                self._poner_volumen(0.0)
             except pygame.error:
                 pass
         elif archivo and archivo.is_file() and archivo.suffix.lower() in self.EXTENSIONES_AUDIO and self.inicializado:
             self._restaurar_pista(archivo, max(0.0, self._numero(e.get("posicion_segundos"))), bool(e.get("reproduciendo")), bool(e.get("pausado")))
         else:
             try:
-                pygame.mixer.music.set_volume(0.0)
+                self._poner_volumen(0.0)
             except pygame.error:
                 pass
     def _restaurar_pista(self, archivo, posicion, estaba_reproduciendo, estaba_pausado):
@@ -260,7 +312,8 @@ class Reproductor:
             fuente = self._fuente(archivo)
             pygame.mixer.music.load(str(fuente))
             self.fuente_actual = fuente
-            pygame.mixer.music.set_volume(0.0)
+            self._ganancia = self._ganancia_de(archivo)
+            self._poner_volumen(0.0)
             pygame.mixer.music.play()
             if posicion > 0:
                 try:
@@ -281,7 +334,7 @@ class Reproductor:
             if self.pausado:
                 pygame.mixer.music.pause()
             else:
-                self.fade_controller.fade_in(self.volumen, self.DURACION_FADE_IN)
+                self._fundido_volumen(self.volumen, self.DURACION_FADE_IN)
             print(f"[ AUDIO ] ♻ Estado restaurado: {archivo.name} ({int(posicion)} s).")
             return True
         except Exception as e:
@@ -290,7 +343,7 @@ class Reproductor:
             self.tiempo_inicio, self.tiempo_acumulado = None, 0.0
             try:
                 pygame.mixer.music.stop()
-                pygame.mixer.music.set_volume(self.volumen)
+                self._poner_volumen(self.volumen)
             except Exception:
                 pass
             print(f"[ AUDIO ] No se pudo restaurar la pista: {e}")
@@ -311,28 +364,27 @@ class Reproductor:
         return [min(1, math.log1p(rep) / 6), min(1, fin / total), min(1, saltos / total),
                 min(1, inter / total), min(1, math.log1p(escuchados) / 11),
                 max(-1, min(1, puntos / 12)), like, min(1, dias / 90)]
-    def _pasada_red(self, registro, modelo=None):
-        m = modelo or self.memoria_musical["modelo"]
-        x = self._caracteristicas_musicales(registro)
+    @classmethod
+    def _pasada(cls, m, x):
         h = [math.tanh(sum(w * v for w, v in zip(fila, x)) + b) for fila, b in zip(m["wi"], m["bh"])]
-        return x, h, self._sigmoide(sum(w * v for w, v in zip(m["wo"], h)) + m["bo"])
+        return x, h, cls._sigmoide(sum(w * v for w, v in zip(m["wo"], h)) + m["bo"])
+    def _pasada_red(self, registro, modelo=None):
+        return self._pasada(modelo or self.memoria_musical["modelo"], self._caracteristicas_musicales(registro))
     def _predecir_afinidad_red(self, registro):
         m = self.memoria_musical.get("modelo")
         if not self._modelo_valido(m):
             m = self.memoria_musical["modelo"] = self._modelo_nuevo()
         return max(-1, min(1, (self._pasada_red(registro, m)[2] - .5) * 2))
     def _entrenar_red(self, registro, tipo):
-        objetivos = {"terminada": (.88, 1), "reproduccion": (.58, .25), "salto": (.12, .8),
-                     "interrupcion": (.32, .35), "me gusta": (.98, 1), "like": (.98, 1),
-                     "favorita": (.98, 1), "favorito": (.98, 1), "no me gusta": (.02, 1),
-                     "dislike": (.02, 1), "rechazo": (.02, 1)}
-        if tipo not in objetivos:
+        if tipo not in self.OBJETIVOS:
             return
         m = self.memoria_musical["modelo"]
         if not self._modelo_valido(m):
             m = self.memoria_musical["modelo"] = self._modelo_nuevo()
-        x, h, y = self._pasada_red(registro, m)
-        objetivo, confianza = objetivos[tipo]
+        self._ajustar_modelo(m, self._caracteristicas_musicales(registro), *self.OBJETIVOS[tipo])
+    def _ajustar_modelo(self, m, x, objetivo, confianza):
+        """Un paso de aprendizaje (Adam) de una red pequeña hacia el objetivo, con la fuerza que da la confianza."""
+        x, h, y = self._pasada(m, x)
         error = max(-1, min(1, (objetivo - y) * confianza))
         wo, gwo, gbo = m["wo"][:], [], error
         gwo = [error * v for v in h]
@@ -361,13 +413,200 @@ class Reproductor:
                 a[mk][idx], a[vk][idx] = mm, vv
             mc, vc = mm / (1 - b1 ** paso), vv / (1 - b2 ** paso)
             return max(-5, min(5, p + self.TASA_APRENDIZAJE * mc / (math.sqrt(vc) + self.EPSILON_ADAM)))
-        for i in range(self.NEURONAS_OCULTAS):
-            for j in range(self.ENTRADAS_RED):
+        for i in range(len(h)):
+            for j in range(len(x)):
                 m["wi"][i][j] = upd(m["wi"][i][j], gwi[i][j], "m_wi", "v_wi", (i, j))
             m["bh"][i] = upd(m["bh"][i], gh[i], "m_bh", "v_bh", i)
             m["wo"][i] = upd(m["wo"][i], gwo[i], "m_wo", "v_wo", i)
         m["bo"] = upd(m["bo"], gbo, "m_bo", "v_bo")
         m["pasos"] = paso
+    # ------------------------------------------------ red del sonido: qué suena y a qué hora le gusta
+    def _rasgos_de(self, archivo):
+        v = (self.memoria_musical.get("sonido") or {}).get(self._clave_archivo(archivo))
+        return sonido.caracteristicas(v)
+    @staticmethod
+    def _vector_sonido(rasgos, ctx):
+        """Rasgos, momento y sus cruces (energía × hora…): así la red aprende «enérgica de mañana, suave de noche»."""
+        return rasgos + ctx + [(r - .5) * c for r in rasgos for c in ctx[:2]]
+    def _entrada_sonido(self, archivo, ctx=None):
+        rasgos = self._rasgos_de(archivo)
+        return self._vector_sonido(rasgos, ctx if ctx is not None else sonido.contexto()) if rasgos else None
+    def _modelo_sonido(self):
+        m = self.memoria_musical.get("modelo_sonido")
+        if not self._modelo_valido(m, self.ENTRADAS_SONIDO, self.NEURONAS_SONIDO):
+            m = self.memoria_musical["modelo_sonido"] = self._modelo_sonido_nuevo()
+        return m
+    def _afinidad_sonido(self, archivo, ctx=None):
+        """-1 a 1: cuánto le gustaría esta canción por cómo suena, a esta hora. 0 si aún no se ha analizado."""
+        x = self._entrada_sonido(archivo, ctx)
+        return max(-1, min(1, (self._pasada(self._modelo_sonido(), x)[2] - .5) * 2)) if x else 0.0
+    def _entrenar_sonido(self, archivo, tipo):
+        x = self._entrada_sonido(archivo)
+        if x and tipo in self.OBJETIVOS:
+            self._ajustar_modelo(self._modelo_sonido(), x, *self.OBJETIVOS[tipo])
+    @staticmethod
+    def _peso_sonido(rep):
+        return .4 + 1.6 / math.sqrt(1 + rep)          # pesa más cuanto menos la conoce: una canción nueva vive de su sonido
+    def _preferencia_por_momento(self):
+        """Lo que la red del sonido aprendió de la hora, en palabras. "" si aún no hay diferencia clara."""
+        m = self._modelo_sonido()
+        if int(m.get("pasos", 0)) < 30:
+            return ""
+        energica, suave = [.85, .75, .7, .4], [.25, .3, .25, .3]
+        def gusto(rasgos, hora):
+            return self._pasada(m, self._vector_sonido(rasgos, sonido.contexto_hora(hora)))[2]
+        manana, noche = gusto(energica, 9) - gusto(suave, 9), gusto(energica, 22) - gusto(suave, 22)
+        if manana > .05 and noche < -.05:
+            return "de mañana prefiere música enérgica y de noche más suave"
+        if manana < -.05 and noche > .05:
+            return "de mañana prefiere música suave y de noche más enérgica"
+        if manana > .05 and noche > .05:
+            return "prefiere música enérgica a cualquier hora"
+        if manana < -.05 and noche < -.05:
+            return "prefiere música suave a cualquier hora"
+        return ""
+    # ------------------------------------------------ acierto: ¿la red adivina lo que usted hará?
+    def _anotar_acierto(self, cual, probabilidad, etiqueta):
+        a = self.memoria_musical.setdefault("acierto", {})
+        a[cual] = (str(a.get(cual, "")) + ("1" if (probabilidad >= .5) == bool(etiqueta) else "0"))[-self.VENTANA_ACIERTO:]
+    def acierto_red(self, cual="red"):
+        """(porcentaje, escuchas medidas) de las últimas escuchas, o None si aún hay menos de 10."""
+        marcas = str((self.memoria_musical.get("acierto") or {}).get(cual, ""))
+        if len(marcas) < 10:
+            return None
+        return round(100 * marcas.count("1") / len(marcas)), len(marcas)
+    # ------------------------------------------------ transiciones: qué va bien después de qué
+    def _aprender_transicion(self, archivo, tipo):
+        previa, peso = getattr(self, "_transicion", None), self.PESO_TRANSICION.get(tipo)
+        if not previa or peso is None or self.cancion_actual is None \
+                or self._clave_archivo(archivo) != self._clave_archivo(self.cancion_actual):
+            return
+        self._transicion = None                          # cada paso de una canción a otra se aprende una sola vez
+        clave, artista, ahora = self._clave_archivo(archivo), self.artista_de(archivo), int(time.time())
+        tablas = self.memoria_musical.setdefault("transiciones", {})
+        pares = [("canciones", f"{previa[0]}>{clave}", self.MAX_TRANSICIONES_CANCIONES)]
+        if "desconocido" not in (previa[1], artista):
+            pares.append(("artistas", f"{previa[1]}>{artista}", self.MAX_TRANSICIONES_ARTISTAS))
+        for grupo, llave, tope in pares:
+            tabla = tablas.setdefault(grupo, {})
+            bien, mal, _ = tabla.get(llave) or (0, 0, 0)
+            tabla[llave] = [round(bien + peso[0], 2), round(mal + peso[1], 2), ahora]
+            if len(tabla) > tope:
+                for vieja in sorted(tabla, key=lambda k: tabla[k][2])[:len(tabla) - tope]:
+                    tabla.pop(vieja, None)
+    def _afinidad_transicion(self, desde, hacia):
+        """-1 a 1: qué tal le suele sentar «hacia» justo después de «desde». 0 si no hay experiencia."""
+        if desde is None or hacia is None:
+            return 0.0
+        tablas = self.memoria_musical.get("transiciones") or {}
+        def nota(grupo, llave):
+            v = (tablas.get(grupo) or {}).get(llave)
+            return (v[0] - v[1]) / (v[0] + v[1] + 2) if v else None
+        c = nota("canciones", f"{self._clave_archivo(desde)}>{self._clave_archivo(hacia)}")
+        a1, a2 = self.artista_de(desde), self.artista_de(hacia)
+        a = None if "desconocido" in (a1, a2) else nota("artistas", f"{a1}>{a2}")
+        if c is None and a is None:
+            return 0.0
+        if c is None or a is None:
+            return a if c is None else c
+        return .65 * c + .35 * a
+    def _clase_de_salto(self, segundos):
+        """Saltar a los 5 s no es lo mismo que a los 3 min: el salto se clasifica por la parte que oyó."""
+        b = self.bordes_de(self.cancion_actual)
+        if b:                                    # sin contar los silencios del principio y del final
+            total = max(1.0, float(b.get("fin") or b["dur"]) - float(b.get("inicio") or 0))
+            segundos = max(0.0, segundos - float(b.get("inicio") or 0))
+        else:
+            try:
+                total = self.duracion_segundos()
+            except Exception:
+                total = None
+        parte = segundos / total if total else None
+        if parte is not None and parte >= .9:
+            return "terminada"
+        if parte is not None and parte >= .6:
+            return "salto_tardio"
+        if segundos < 15 or (parte is not None and parte < .15):
+            return "salto_temprano"
+        return "salto"
+    # ------------------------------------------------ análisis del sonido de la biblioteca, en segundo plano
+    def _iniciar_analisis(self):
+        if not getattr(configuracion, "REPRODUCTOR_ANALIZAR_SONIDO", True) or not self._ruta_ffmpeg():
+            return
+        self._parar_analisis = threading.Event()
+        threading.Thread(target=self._analizar_biblioteca, daemon=True, name="MILLER-SonidoBiblioteca").start()
+    def _pendiente_de_analisis(self):
+        ahora = time.time()
+        with self._lock:
+            hechas = self.memoria_musical.get("sonido") or {}
+            orden = ([self.cancion_actual] if self.cancion_actual else []) + list(self.cola) + list(self.canciones)
+            for p in orden:
+                if not any(self._falta_analizar(hechas.get(self._clave_archivo(p)), ahora)):
+                    continue
+                try:
+                    if ahora - Path(p).stat().st_mtime < 60:      # recién llegada: el agente aún puede renombrarla
+                        continue
+                except OSError:
+                    continue
+                return p
+        return None
+    @staticmethod
+    def _falta_analizar(v, ahora):
+        """(faltan los rasgos, faltan los bordes) de una canción."""
+        v = v if isinstance(v, dict) else {}
+        reciente = lambda d: d.get("fallo") and ahora - d.get("t", 0) < 7 * 86400
+        if reciente(v):                                       # ffmpeg no pudo leerla hace poco: se deja
+            return False, False
+        b = v.get("bordes")
+        bordes_ok = isinstance(b, dict) and (b.get("vb") == sonido.VERSION_BORDES or reciente(b))
+        return v.get("v") != sonido.VERSION, not bordes_ok
+    def _olvidar_sonidos_ausentes(self):
+        with self._lock:
+            hechas = self.memoria_musical.get("sonido") or {}
+            vivas = {self._clave_archivo(p) for p in self.canciones} | set(self.memoria_musical.get("canciones") or {})
+            for k in [k for k in hechas if k not in vivas]:
+                hechas.pop(k, None)
+    def _analizar_biblioteca(self):
+        parar = self._parar_analisis
+        if parar.wait(float(getattr(configuracion, "REPRODUCTOR_ESPERA_ANALISIS", 20))):
+            return
+        sin_guardar = 0
+        while not parar.is_set() and not self.cerrado:
+            pista = self._pendiente_de_analisis()
+            if pista is None:
+                if sin_guardar:
+                    self._olvidar_sonidos_ausentes()
+                    self.guardar_memoria_musical()
+                    sin_guardar = 0
+                if parar.wait(120):
+                    return
+                try:
+                    self.actualizar_lista()
+                except Exception:
+                    pass
+                continue
+            clave = self._clave_archivo(pista)
+            with self._lock:
+                previa = dict((self.memoria_musical.get("sonido") or {}).get(clave) or {})
+            falta_rasgos, falta_bordes = self._falta_analizar(previa, time.time())
+            entrada = previa
+            if falta_rasgos:
+                entrada = dict(sonido.analizar(pista, self._ffmpeg) or {"fallo": True, "t": int(time.time())})
+                if "bordes" in previa:
+                    entrada["bordes"] = previa["bordes"]
+            if falta_bordes and not entrada.get("fallo"):
+                entrada["bordes"] = sonido.bordes(pista, self._ffmpeg) or {"fallo": True, "t": int(time.time())}
+            with self._lock:
+                actual = (self.memoria_musical.get("sonido") or {}).get(clave) or {}
+                if isinstance(actual.get("bordes"), dict) and "bordes" not in entrada:
+                    entrada["bordes"] = actual["bordes"]           # medidos mientras tanto al empezar a sonar
+                self.memoria_musical.setdefault("sonido", {})[clave] = entrada
+            sin_guardar += 1
+            if sin_guardar >= 10:
+                self.guardar_memoria_musical()
+                sin_guardar = 0
+            if parar.wait(1.5):
+                return
     def _registro_cancion(self, archivo):
         clave = self._clave_archivo(archivo)
         canciones = self.memoria_musical.setdefault("canciones", {})
@@ -388,19 +627,42 @@ class Reproductor:
             return
         with self._lock:
             r, ahora = self._registro_cancion(archivo), time.time()
+            salto = self._foto_salto(archivo, tipo)          # antes de tocar la ficha: lo que se sabía al empezar
+            etiqueta = self.ETIQUETAS_ACIERTO.get(tipo)
+            if etiqueta is not None:                     # antes de aprender: ¿lo habría adivinado?
+                p_red = self._pasada_red(r)[2]
+                x = self._entrada_sonido(archivo)
+                p_son = self._pasada(self._modelo_sonido(), x)[2] if x else None
+                self._anotar_acierto("red", p_red if p_son is None else (p_red + p_son) / 2, etiqueta)
+                if p_son is not None:
+                    self._anotar_acierto("sonido", p_son, etiqueta)
             segundos = max(0, self._numero(segundos))
             r["ultima_interaccion"], r["segundos_ultima_sesion"] = ahora, segundos
             r["segundos_escuchados"] = self._numero(r.get("segundos_escuchados")) + segundos
             if tipo == "reproduccion":
                 r["reproducciones"] += 1
                 r["ultima_reproduccion"] = ahora
-            elif tipo in {"terminada", "salto", "interrupcion"}:
-                r[{"terminada": "terminadas", "salto": "saltos", "interrupcion": "interrupciones"}[tipo]] += 1
-            pesos = {"reproduccion": .15, "terminada": 1, "salto": -1.25, "interrupcion": -.25}
+            elif tipo in {"terminada", "salto", "salto_temprano", "interrupcion"}:
+                r[{"terminada": "terminadas", "salto": "saltos", "salto_temprano": "saltos",
+                   "interrupcion": "interrupciones"}[tipo]] += 1
+            if tipo in self.CAMPO_SALTO:                 # y cuántas veces de cada forma
+                campo = self.CAMPO_SALTO[tipo]
+                r[campo] = int(self._numero(r.get(campo))) + 1
+            if tipo == "salto_cansancio":                # la deja descansar en vez de aprender que no le gusta
+                r["descanso_hasta"] = int(ahora + self.DESCANSO_CANSANCIO_S)
+            if tipo in ("salto", "salto_temprano"):
+                self._cola_racha().append((time.monotonic(), self._clave_archivo(archivo)))
+            elif tipo in ("terminada", "salto_tardio"):
+                self._cola_racha().clear()                      # si escucha una entera, la racha de saltos se acaba
+            if tipo in self.PESO_TRANSICION or tipo == "interrupcion":
+                self._ultimo_fin = time.monotonic()
+            pesos = {"reproduccion": .15, "terminada": 1, "salto": -1.25, "salto_temprano": -1.8,
+                     "salto_tardio": -.15, "salto_cansancio": -.2, "interrupcion": -.25}
             r["puntuacion"] = max(-20, min(100, self._numero(r.get("puntuacion")) + pesos.get(tipo, 0)))
             artista = r.get("artista_estimado", "desconocido")
             ar = self.memoria_musical.setdefault("artistas", {}).setdefault(artista, {"reproducciones": 0, "terminadas": 0, "saltos": 0, "puntuacion": 0})
-            for campo, ev in (("reproducciones", "reproduccion"), ("terminadas", "terminada"), ("saltos", "salto")):
+            for campo, ev in (("reproducciones", "reproduccion"), ("terminadas", "terminada"), ("saltos", "salto"),
+                              ("saltos", "salto_temprano")):
                 if tipo == ev:
                     ar[campo] = int(ar.get(campo, 0)) + 1
             ar["puntuacion"] = max(-100, min(500, self._numero(ar.get("puntuacion")) + pesos.get(tipo, 0)))
@@ -409,7 +671,13 @@ class Reproductor:
                 rec.append({"ruta": self._clave_archivo(archivo), "nombre": Path(archivo).name, "tiempo": int(ahora)})
                 del rec[:-self.MAX_CANCIONES_RECIENTES]
             self._registrar_diario(tipo, archivo, segundos, artista)
+            if salto is not None:
+                self._aprender_salto(salto, tipo, r, ar)
+            if tipo == "terminada":
+                r.pop("errores", None)                       # sonó entera: el fallo de antes ya no preocupa
             self._entrenar_red(r, tipo)
+            self._entrenar_sonido(archivo, tipo)
+            self._aprender_transicion(archivo, tipo)
             self.guardar_memoria_musical()
     NIVEL_POR_DEFECTO = 0.15                     # RMS típico de una canción si aún no se ha medido
     def nivel_cancion_actual(self):
@@ -419,7 +687,7 @@ class Reproductor:
             return None
         r = (self.memoria_musical.get("canciones") or {}).get(self._clave_archivo(actual)) or {}
         try:
-            return float(r["rms"])
+            return float(r["rms"]) * (self._ganancia or 1.0)        # el que se oye, ya nivelado
         except (KeyError, TypeError, ValueError):
             return None
     def posicion_segundos(self):
@@ -439,13 +707,19 @@ class Reproductor:
         except Exception:
             return None
 
+    def golpe_actual(self):
+        """Cuánto suena la canción justo ahora (0-1), o None si aún no se sabe. La ventana lo usa para su onda."""
+        from utilidades import duracion
+        actual = self.cancion_actual
+        onda = duracion.onda_de(actual, self._ruta_ffmpeg()) if actual is not None else None
+        return duracion.golpe(onda, self.posicion_segundos()) if onda else None
     def _ruta_ffmpeg(self):
+        """FFmpeg para medir y analizar canciones: se busca una vez (audio/formatos.py)."""
         if getattr(self, "_ffmpeg", "?") != "?":
             return self._ffmpeg
-        import shutil
-        candidatos = [self.carpeta.parent / "modelos" / "ffmpeg-master-gpl" / "bin" / "ffmpeg.exe", shutil.which("ffmpeg")]
-        self._ffmpeg = next((str(c) for c in candidatos if c and Path(c).is_file()), None)
+        self._ffmpeg = buscar_ffmpeg(None, self.carpeta.parent / "modelos")
         return self._ffmpeg
+
     def _medir_nivel(self, archivo):
         """En segundo plano y solo una vez por canción: ffmpeg volumedetect sobre 60 s del tema."""
         if self.nivel_cancion_actual() is not None or not self._ruta_ffmpeg():
@@ -453,7 +727,7 @@ class Reproductor:
         def medir():
             import subprocess
             try:
-                extra = {"creationflags": 0x08000000 | 0x00004000} if os.name == "nt" else {}   # sin ventana y con prioridad baja
+                extra = opciones_proceso()
                 r = subprocess.run([self._ffmpeg, "-hide_banner", "-nostats", "-ss", "30", "-t", "60", "-i", str(archivo),
                                     "-af", "volumedetect", "-vn", "-f", "null", "-"], capture_output=True, text=True,
                                    timeout=60, stdin=subprocess.DEVNULL, **extra)
@@ -481,8 +755,14 @@ class Reproductor:
             dia["reproducciones"] += 1
             dia["canciones"][nombre] = int(dia["canciones"].get(nombre, 0)) + 1
             dia["artistas"][artista] = int(dia["artistas"].get(artista, 0)) + 1
-        elif tipo in ("terminada", "salto"):
-            dia[{"terminada": "terminadas", "salto": "saltos"}[tipo]] += 1
+        elif tipo in ("terminada", "salto", "salto_temprano"):
+            dia["terminadas" if tipo == "terminada" else "saltos"] += 1
+        if tipo in self.CAMPO_SALTO:                       # cómo se saltó: al principio, a medias, casi al final…
+            formas = dia.setdefault("formas", {})
+            formas[tipo] = int(formas.get(tipo, 0)) + 1
+            if tipo == "salto_temprano":
+                al_inicio = dia.setdefault("al_inicio", {})
+                al_inicio[nombre] = int(al_inicio.get(nombre, 0)) + 1
         for viejo in sorted(diario)[:-self.DIAS_DIARIO]:          # conserva los últimos 90 días
             diario.pop(viejo, None)
     def resumen_dia(self, fecha=None):
@@ -498,29 +778,66 @@ class Reproductor:
         top = sorted(dia.get("canciones", {}).items(), key=lambda x: -x[1])[:3]
         return {"fecha": clave, "reproducciones": dia["reproducciones"], "minutos": dia.get("minutos", 0),
                 "saltos": dia.get("saltos", 0), "top": [n for n, _ in top]}
+    CAMPO_SALTO = {"salto_temprano": "saltos_inicio", "salto": "saltos_medias", "salto_tardio": "saltos_tardios",
+                   "salto_cansancio": "saltos_cansancio"}
+
     def _registrar_fin_actual(self, tipo):
         if self.cancion_actual:
-            self._registrar_evento(tipo, self.cancion_actual, self._calcular_tiempo_actual())
-    def registrar_interaccion(self, tipo, nombre=None):
-        archivo = self.buscar_cancion(nombre) if nombre else self.cancion_actual
-        if archivo is None:
+            segundos = self._calcular_tiempo_actual()
+            dur = self.duracion_segundos()
+            if dur:                                      # lo que dura: el modelo de saltos lo usa sin medirla otra vez
+                self._registro_cancion(self.cancion_actual)["duracion"] = round(float(dur), 1)
+            if tipo == "salto":
+                tipo = self._clase_de_salto(segundos)
+                if tipo == "salto_temprano" and self._es_cansancio(self.cancion_actual):
+                    tipo = "salto_cansancio"
+            self.ultimo_salto = (Path(self.cancion_actual).stem, tipo)
+            self._registrar_evento(tipo, self.cancion_actual, segundos)
+
+    def _es_cansancio(self, archivo):
+        """Saltarse al principio una canción que suele oír entera, y que ha sonado varias veces estos días, es cansancio,
+        no disgusto: «me la sé de memoria», no «no me gusta»."""
+        r = self.registro_de(archivo)
+        fin = self._numero(r.get("terminadas"))
+        saltos = self._numero(r.get("saltos"))
+        querida = r.get("preferencia_explicita") == "me gusta" or (fin >= 3 and fin >= 2 * saltos)
+        if not querida:
             return False
-        tipo = self._texto_busqueda(tipo)
-        pesos = {"me gusta": 2, "like": 2, "favorita": 2, "favorito": 2, "no me gusta": -3, "dislike": -3, "rechazo": -3}
+        clave, hace_3_dias = self._clave_archivo(archivo), time.time() - 3 * 86400
+        veces = sum(1 for x in self.memoria_musical.get("recientes", [])
+                    if isinstance(x, dict) and x.get("ruta") == clave and self._numero(x.get("tiempo")) >= hace_3_dias)
+        return veces >= 3
+    version_gustos = 0                           # cambia al marcar un «me gusta»: la ventana sabe que debe repintar
+    def registro_de(self, archivo):
+        """La ficha de una canción, solo para leer (no la crea). Vacía si no tiene."""
+        return (self.memoria_musical.get("canciones") or {}).get(self._clave_archivo(archivo)) or {}
+
+    def artista_de(self, archivo):
+        """El artista de una canción según su ficha o su nombre. No crea la ficha."""
+        return self.registro_de(archivo).get("artista_estimado") or self._metadatos_archivo(archivo)["artista_estimado"]
+
+    def gusto_de(self, archivo):
+        """1 le gusta a usted, -1 no le gusta, 0 no lo ha dicho."""
+        r = (self.memoria_musical.get("canciones") or {}).get(self._clave_archivo(archivo)) or {}
+        return {"me gusta": 1, "no me gusta": -1}.get(r.get("preferencia_explicita"), 0)
+    def fijar_gusto(self, archivo, valor):
+        """Lo que usted dice de una canción: 1, -1 o 0 (quitar la marca). Decirlo dos veces no cuenta doble."""
         with self._lock:
-            r = self._registro_cancion(archivo)
-            if tipo in pesos:
-                r["puntuacion"] = max(-20, min(100, self._numero(r.get("puntuacion")) + pesos[tipo]))
-                r["ultima_interaccion"], r["preferencia_explicita"] = time.time(), tipo
-                clave = "likes" if pesos[tipo] > 0 else "dislikes"
-                pref = self.memoria_musical.setdefault("preferencias", {})
-                pref[clave] = int(pref.get(clave, 0)) + 1
-                self._entrenar_red(r, tipo)
-            elif tipo in {"busqueda", "buscar"}:
-                r["busquedas"] = int(r.get("busquedas", 0)) + 1
+            r, antes, puntos = self._registro_cancion(archivo), self.gusto_de(archivo), {1: 4, 0: 0, -1: -6}
+            if valor == antes:
+                return True
+            r["puntuacion"] = max(-20, min(100, self._numero(r.get("puntuacion")) + puntos[valor] - puntos[antes]))
+            r["ultima_interaccion"] = time.time()
+            if valor:
+                r["preferencia_explicita"] = "me gusta" if valor > 0 else "no me gusta"
+                self._entrenar_red(r, r["preferencia_explicita"])
+                self._entrenar_sonido(archivo, r["preferencia_explicita"])
             else:
-                return False
+                r.pop("preferencia_explicita", None)
+            self.version_gustos += 1
             return self.guardar_memoria_musical()
+    def canciones_que_gustan(self):
+        return [p for p in self.actualizar_lista() if self.gusto_de(p) > 0]
     def recomendar_canciones(self, limite=10, excluir_actual=False):
         try:
             limite = max(1, int(limite))
@@ -530,6 +847,8 @@ class Reproductor:
             biblioteca = self.actualizar_lista()
             actual = self._clave_archivo(self.cancion_actual) if self.cancion_actual else None
             recientes = Counter(x.get("ruta") for x in self.memoria_musical.get("recientes", []) if isinstance(x, dict))
+            ctx, desde = sonido.contexto(), self.cancion_actual
+            c_salto, m_salto = self._contexto_salto(), self._modelo_salto()
             valores = []
             for p in biblioteca:
                 clave = self._clave_archivo(p)
@@ -540,13 +859,103 @@ class Reproductor:
                 ar = self.memoria_musical.get("artistas", {}).get(art, {})
                 rep, fin, saltos = (self._numero(r.get(k)) for k in ("reproducciones", "terminadas", "saltos"))
                 v = self._numero(r.get("puntuacion")) + .15 * self._numero(ar.get("puntuacion"))
-                v += 2 * self._predecir_afinidad_red(r) + min(1.5, fin * .25) - min(2, saltos * .65)
+                v += 2 * self._predecir_afinidad_red(r) + min(1.5, fin * .25) - self._penalizacion_saltos(r)
+                if self.apartada(r) or self._numero(r.get("descanso_hasta")) > time.time():
+                    v -= 5                                    # apartada o descansando: al final de la lista
                 v += 1.5 / math.sqrt(1 + rep) - min(3, recientes[clave] * .8)
                 if rep == 0:
                     v += .5
+                gusto = {"me gusta": 1, "no me gusta": -1}.get(r.get("preferencia_explicita"), 0)
+                if gusto < 0:
+                    continue                                  # lo que no le gusta no se recomienda nunca
+                v += 1.2 * gusto
+                v += self._peso_sonido(rep) * self._afinidad_sonido(p, ctx) + 2.0 * self._afinidad_transicion(desde, p)
+                v += self._valor_prediccion(prediccion.probabilidad(m_salto, self._entrada_salto(p, c_salto)), gusto)
                 valores.append((v + random.uniform(-.15, .15), p))
             valores.sort(reverse=True, key=lambda x: x[0])
             return [p for _, p in valores[:limite]]
+    def favoritas(self, limite=3):
+        """Sus canciones favoritas para el asistente: primero las que marcó con ♥, luego lo que la red y las escuchas dicen
+        que más le gusta (al menos dos escuchas). Solo canciones que siguen en la biblioteca; nunca las de «no me gusta»."""
+        with self._lock:
+            canciones = self.memoria_musical.get("canciones") or {}
+            puntos = []
+            for p in self.actualizar_lista():
+                r = canciones.get(self._clave_archivo(p))
+                if not r:
+                    continue
+                pref = r.get("preferencia_explicita")
+                if pref == "no me gusta":
+                    continue
+                rep, fin, saltos = (self._numero(r.get(k)) for k in ("reproducciones", "terminadas", "saltos"))
+                if pref != "me gusta" and rep < 2:
+                    continue
+                v = (10 if pref == "me gusta" else 0) + self._numero(r.get("puntuacion")) * .3
+                v += 3 * self._predecir_afinidad_red(r) + min(3, fin * .3) - min(3, saltos * .5)
+                if pref != "me gusta" and (v <= 0 or saltos > fin):
+                    continue                                  # la que se salta más de lo que se escucha no es favorita
+                puntos.append((v, p.stem))
+        puntos.sort(key=lambda x: (-x[0], x[1]))
+        return [n for _, n in puntos[:max(1, int(limite))]]
+    def resumen_aprendizaje_musical(self):
+        """Lo que la red del reproductor ha aprendido, en una frase corta para el asistente. "" si aún no sabe nada."""
+        with self._lock:
+            canciones = self.memoria_musical.get("canciones") or {}
+            pasos = int((self.memoria_musical.get("modelo") or {}).get("pasos", 0))
+            gustan = sum(1 for r in canciones.values() if r.get("preferencia_explicita") == "me gusta")
+            no_gustan = sum(1 for r in canciones.values() if r.get("preferencia_explicita") == "no me gusta")
+            artistas = [(n, self._numero(a.get("puntuacion"))) for n, a in (self.memoria_musical.get("artistas") or {}).items()
+                        if n and n != "desconocido" and int(a.get("reproducciones", 0) or 0) >= 2]
+            acierto = self.acierto_red("red")
+            analizadas = sum(1 for v in (self.memoria_musical.get("sonido") or {}).values()
+                             if isinstance(v, dict) and not v.get("fallo"))
+            pasos_seguidos = len((self.memoria_musical.get("transiciones") or {}).get("canciones") or {})
+            momento = self._preferencia_por_momento()
+        if not pasos and not gustan:
+            return ""
+        partes = [f"Red musical entrenada con {pasos} escuchas y marcas"]
+        if gustan or no_gustan:
+            partes.append(f"{gustan} canciones le gustan y {no_gustan} no")
+        if artistas:
+            partes.append(f"artista preferido: {max(artistas, key=lambda x: x[1])[0].title()}")
+        favoritas = self.favoritas(1)
+        if favoritas:
+            partes.append(f"favorita: {favoritas[0]}")
+        if acierto:
+            partes.append(f"acierta el {acierto[0]} % de las veces si una canción le gustará (últimas {acierto[1]} escuchas)")
+        acierto_salto = self.acierto_red("salto")
+        if acierto_salto:
+            partes.append(f"adivina antes de que suene si la saltará el {acierto_salto[0]} % de las veces")
+        if analizadas:
+            partes.append(f"conoce el sonido de {analizadas} canciones")
+        if momento:
+            partes.append(momento)
+        if pasos_seguidos:
+            partes.append(f"aprendió {pasos_seguidos} pasos de una canción a otra")
+        return "; ".join(partes) + "."
+    def fusionar_aprendizaje(self, quitada, conservada):
+        """El agente apartó una copia: lo aprendido de ella (escuchas, saltos, ♥) pasa a la canción que se queda."""
+        with self._lock:
+            canciones = self.memoria_musical.get("canciones") or {}
+            (self.memoria_musical.get("sonido") or {}).pop(self._clave_archivo(quitada), None)
+            r = canciones.pop(self._clave_archivo(quitada), None)
+            if not r:
+                return False
+            destino = self._registro_cancion(conservada)
+            self._sumar_registro(destino, r)
+            self.guardar_memoria_musical()
+            return True
+    def _sumar_registro(self, destino, r):
+        for k in ("reproducciones", "terminadas", "saltos", "interrupciones", "segundos_escuchados"):
+            destino[k] = self._numero(destino.get(k)) + self._numero(r.get(k))
+        destino["puntuacion"] = max(-20, min(100, self._numero(destino.get("puntuacion")) + self._numero(r.get("puntuacion"))))
+        for k in ("ultima_reproduccion", "ultima_interaccion"):
+            destino[k] = max(self._numero(destino.get(k)), self._numero(r.get(k)))
+        if r.get("preferencia_explicita") and not destino.get("preferencia_explicita"):
+            destino["preferencia_explicita"] = r["preferencia_explicita"]
+        for k in ("rms",):
+            if k in r and k not in destino:
+                destino[k] = r[k]
     def obtener_perfil_musical(self):
         with self._lock:
             canciones = self.memoria_musical.get("canciones", {})
@@ -569,7 +978,11 @@ class Reproductor:
                 if not pygame.mixer.get_init():
                     pygame.mixer.init()
                 self.inicializado, self.cerrado = True, False
-                pygame.mixer.music.set_volume(self.volumen)
+                self._poner_volumen(self.volumen)
+                try:
+                    self._canal_de_salida()            # reservado desde el principio: la voz nunca lo toma
+                except Exception as e:
+                    print(f"[ AUDIO ] Canal de mezcla no disponible: {e}")
                 print(f"[ AUDIO ] Motor 3.6 inicializado. Volumen: {self.obtener_volumen()}%")
                 return True
             except Exception as e:
@@ -643,43 +1056,305 @@ class Reproductor:
         self.actualizar_lista()
         r = [(1 if (n := self._normalizar_texto(p.stem)) == q else .9 if q in n else SequenceMatcher(None, q, n).ratio(), p) for p in self.canciones]
         return [p for score, p in sorted(r, key=lambda x: x[0], reverse=True) if score >= .35]
-    def _seleccionar_automatica(self):
-        if self.cola:
-            return self.cola[0]
-        if self.modo_aleatorio:
-            return self._seleccionar_aleatoria()
-        if self.indice_actual >= 0 and self.canciones:
-            return self.canciones[(self.indice_actual + 1) % len(self.canciones)]
-        return self.canciones[0] if self.canciones else None
+    def _penalizacion_saltos(self, r):
+        """Cuánto resta lo saltado, según CÓMO se saltó: al principio pesa mucho, a medias algo, casi al final casi nada
+        y por cansancio nada (de eso se encarga el descanso)."""
+        inicio, medias = self._numero(r.get("saltos_inicio")), self._numero(r.get("saltos_medias"))
+        sin_clase = max(0.0, self._numero(r.get("saltos")) - inicio - medias)       # saltos de antes de saber la forma
+        return min(2.6, .8 * inicio + .45 * medias + .65 * sin_clase + .05 * self._numero(r.get("saltos_tardios")))
+
+    def apartada(self, r):
+        """Saltada al principio una y otra vez y nunca terminada: no la pone por su cuenta (usted sí puede pedirla)."""
+        return (self._numero(r.get("saltos_inicio")) >= self.APARTADA_SALTOS and not self._numero(r.get("terminadas"))
+                and r.get("preferencia_explicita") != "me gusta")
+
+    def _cola_racha(self):
+        return self.__dict__.setdefault("_racha", deque())
+
+    def _racha_actual(self):
+        """Las canciones saltadas seguidas en los últimos 10 min (sin oír ninguna entera entre medias)."""
+        ahora, racha = time.monotonic(), self._cola_racha()
+        while racha and ahora - racha[0][0] > self.RACHA_S:
+            racha.popleft()
+        return [k for _, k in racha]
+
+    @staticmethod
+    def _parecido(a, b):
+        """0 a 1: cuánto se parecen dos canciones por cómo suenan (energía, tempo, brillo, dinámica)."""
+        if not a or not b:
+            return 0.0
+        return max(0.0, 1.0 - math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b))) / 1.2)
+
     def _seleccionar_aleatoria(self):
         if not self.canciones:
             return None
         disp = [p for p in self.canciones if p != self.cancion_actual] or self.canciones.copy()
         recientes = Counter(x.get("ruta") for x in self.memoria_musical.get("recientes", []) if isinstance(x, dict))
         locales = {self._clave_archivo(p) for p in self.historial[-self.CANCIONES_RECIENTES_A_EVITAR:]}
+        ctx = sonido.contexto()
         artistas = Counter(self._metadatos_archivo(x.get("nombre", "")).get("artista_estimado", "desconocido")
                            for x in self.memoria_musical.get("recientes", [])[-15:] if isinstance(x, dict))
+        ahora = time.time()
+        # Racha de saltos: si se saltó dos o más seguidas, no le apetece eso ahora: busca otro estilo y apuesta segura.
+        racha = self._racha_actual()
+        racha = racha if len(racha) >= 2 else []
+        canciones = self.memoria_musical.get("canciones", {})
+        sonido_saltado = [self._rasgos_de(Path(k)) for k in racha]
+        sonido_saltado = [x for x in sonido_saltado if x]
+        artistas_saltados = {canciones.get(k, {}).get("artista_estimado") for k in racha} - {None, "desconocido"}
+        c_salto, m_salto = self._contexto_salto(ahora), self._modelo_salto()
         vals = []
         for p in disp:
             k = self._clave_archivo(p)
-            r = self.memoria_musical.get("canciones", {}).get(k, {})
+            r = canciones.get(k, {})
             art = r.get("artista_estimado", self._metadatos_archivo(p)["artista_estimado"])
-            rep, fin, saltos, inter = (max(0, self._numero(r.get(x))) for x in ("reproducciones", "terminadas", "saltos", "interrupciones"))
-            v = .42 * self._numero(r.get("puntuacion")) + 1.8 * self._predecir_afinidad_red(r)
-            v += min(1.3, fin * .22) - min(2.2, saltos * .65) - min(.8, inter * .12) + 1.65 / math.sqrt(1 + rep)
-            if rep == 0:
-                v += .45
-            v -= min(3, recientes[k] * .9) + (1.2 if k in locales else 0) + min(1.4, artistas[art] * .35)
+            rep, fin, inter = (max(0, self._numero(r.get(x))) for x in ("reproducciones", "terminadas", "interrupciones"))
+            gusto = self.gusto_de(p)
+            p_salto = prediccion.probabilidad(m_salto, self._entrada_salto(p, c_salto))
+            partes = {
+                "historial": .42 * self._numero(r.get("puntuacion")) + min(1.3, fin * .22),
+                "red": 1.8 * self._predecir_afinidad_red(r),
+                "saltos": -self._penalizacion_saltos(r) - min(.8, inter * .12),
+                "novedad": 1.65 / math.sqrt(1 + rep) + (.45 if rep == 0 else 0),
+                "gusto": {1: 1.2, -1: -5}.get(gusto, 0),                      # lo que usted dijo manda
+                "sonido": self._peso_sonido(rep) * self._afinidad_sonido(p, ctx),   # cómo suena, a esta hora
+                "transicion": 2.0 * self._afinidad_transicion(self.cancion_actual, p),
+                "repeticion": -(min(3, recientes[k] * .9) + (1.2 if k in locales else 0) + min(1.4, artistas[art] * .35)),
+                # ¿la saltará si suena ahora? Lo que le gusta no se aparta por esto: como mucho baja un poco.
+                "prediccion": self._valor_prediccion(p_salto, gusto),
+            }
             ultima = self._numero(r.get("ultima_reproduccion"))
             if ultima:
-                v += min(.8, math.log1p(max(0, time.time() - ultima) / 86400) / 5)
-            vals.append((v + random.uniform(-.18, .18), p))
-        mx = max(v for v, _ in vals)
-        pesos = [math.exp(max(-20, min(0, (v - mx) / 1.35)) ) for v, _ in vals]
+                partes["repeticion"] += min(.8, math.log1p(max(0, ahora - ultima) / 86400) / 5)
+            if self._numero(r.get("descanso_hasta")) > ahora:
+                partes["descanso"] = -4.0                               # está cansado de ella: que descanse
+            if self.apartada(r):
+                partes["apartada"] = -6.0
+            if racha:
+                parecido = max((self._parecido(self._rasgos_de(p), x) for x in sonido_saltado), default=0.0)
+                partes["cambio"] = -1.6 * parecido - (1.0 if art in artistas_saltados else 0) + .5 * min(1, fin / 3)
+            v = sum(partes.values())
+            partes["_r"], partes["_p"] = r, p_salto
+            vals.append((v + random.uniform(-.18, .18), p, partes))
+        mx = max(v for v, _, _ in vals)
+        pesos = [math.exp(max(-20, min(0, (v - mx) / 1.35))) for v, _, _ in vals]
         try:
-            return random.choices([p for _, p in vals], weights=pesos, k=1)[0]
+            elegida, partes = random.choices([(p, d) for _, p, d in vals], weights=pesos, k=1)[0]
         except (ValueError, IndexError, OverflowError):
             return random.choice(disp)
+        self._anotar_motivo(elegida, partes, bool(racha))
+        return elegida
+
+    MOTIVOS = {"gusto": "usted la marcó con «me gusta»", "historial": "suele escucharla entera",
+               "red": "por lo que he aprendido de sus gustos le va a gustar", "sonido": "suena a lo que le gusta a esta hora",
+               "transicion": "va bien después de la anterior", "novedad": "casi no la ha oído y quiero ver si le gusta",
+               "cambio": "saltó varias seguidas y cambié de estilo",
+               "prediccion": "calculo que ahora no la va a saltar"}
+
+    def _anotar_motivo(self, archivo, partes, racha=False):
+        """Por qué eligió esta canción: las dos razones que más pesaron (para «¿por qué pusiste esta?»). Lo que usted dijo
+        («me gusta») va siempre primero, y no se dan razones que se contradigan (nueva y «suele escucharla entera»)."""
+        r = partes.get("_r") or {}
+        validas = {k: v for k, v in partes.items() if k in self.MOTIVOS and v > .25}
+        if self._numero(r.get("reproducciones")) > 1:
+            validas.pop("novedad", None)
+        if self._numero(r.get("terminadas")) < 2:
+            validas.pop("historial", None)
+        if self._numero(r.get("reproducciones")) < 2:
+            validas.pop("prediccion", None)              # sin escucharla antes, no lo afirma
+        if "gusto" in validas:
+            validas["gusto"] = 99.0
+        razones = sorted(((v, k) for k, v in validas.items()), reverse=True)
+        textos = [self.MOTIVOS[k] for _, k in razones[:2]]
+        if racha and self.MOTIVOS["cambio"] not in textos:
+            textos = [self.MOTIVOS["cambio"]] + textos[:1]
+        self.motivo = {"cancion": self._clave_archivo(archivo), "razones": textos or ["la elegí al azar entre las que le gustan"],
+                       "p_salto": partes.get("_p")}
+
+    def motivo_actual(self):
+        """Por qué suena lo que suena, en una frase. None si no suena nada."""
+        actual = self.cancion_actual
+        if actual is None:
+            return None
+        nombre = Path(actual).stem
+        m = getattr(self, "motivo", None) or {}
+        if m.get("cancion") != self._clave_archivo(actual):
+            return f"Suena «{nombre}» porque usted la pidió, señor."
+        return f"Puse «{nombre}» porque " + " y ".join(m["razones"]) + "."
+
+    def resumen_saltos(self, dias=7):
+        """Cómo ha saltado las canciones estos días: al principio, a medias, casi al final, por cansancio; y cuál se
+        salta más al principio. None si no hay escuchas."""
+        diario = self.memoria_musical.get("diario") or {}
+        formas, terminadas, al_inicio = Counter(), 0, Counter()
+        for fecha in sorted(diario)[-max(1, int(dias)):]:
+            dia = diario[fecha] or {}
+            formas.update({k: int(v) for k, v in (dia.get("formas") or {}).items()})
+            terminadas += int(dia.get("terminadas", 0) or 0)
+            al_inicio.update({k: int(v) for k, v in (dia.get("al_inicio") or {}).items()})
+        if not terminadas and not formas:
+            return None
+        canciones = self.memoria_musical.get("canciones") or {}
+        apartadas = sorted(Path(r.get("nombre") or k).stem for k, r in canciones.items() if self.apartada(r))
+        cansadas = sorted(Path(r.get("nombre") or k).stem for k, r in canciones.items()
+                          if self._numero(r.get("descanso_hasta")) > time.time())
+        return {"terminadas": terminadas, "inicio": formas["salto_temprano"], "medias": formas["salto"],
+                "final": formas["salto_tardio"], "cansancio": formas["salto_cansancio"],
+                "mas_saltada": al_inicio.most_common(1)[0][0] if al_inicio else None,
+                "apartadas": apartadas, "descansando": cansadas}
+
+    # ------------------------------------------------ predicción de saltos: ¿la saltará si suena ahora?
+    ETIQUETA_SALTO = {"terminada": 0, "salto_tardio": 0, "salto": 1, "salto_temprano": 1}    # para medir el acierto
+    LISTA_SEGURA_POR_ARTISTA = 2
+
+    def _modelo_salto(self):
+        m = self.memoria_musical.get("modelo_salto")
+        if not prediccion.valido(m):
+            m = self.memoria_musical["modelo_salto"] = prediccion.nuevo()
+        return m
+
+    @staticmethod
+    def _valor_prediccion(p_salto, gusto=0):
+        """Lo que suma (o resta) al elegir una canción con esa probabilidad de salto. Lo marcado con «me gusta» no baja
+        de -0,4: el modelo puede dudar, pero lo que a usted le gusta no se aparta."""
+        valor = 2.2 * (.35 - float(p_salto))
+        return max(-.4, valor) if gusto > 0 else valor
+
+    def _contexto_salto(self, momento=None):
+        """Lo que vale igual para todas las canciones en un momento (se calcula una vez por elección)."""
+        momento = time.time() if momento is None else float(momento)
+        recientes = Counter(x.get("ruta") for x in self.memoria_musical.get("recientes", [])
+                            if isinstance(x, dict) and 0 <= momento - self._numero(x.get("tiempo")) < 86400)
+        return {"momento": momento, "hora": sonido.contexto(momento),
+                "franja": prediccion.franja(time.localtime(momento).tm_hour),
+                "racha": len(self._racha_actual()), "recientes": recientes}
+
+    def _entrada_salto(self, archivo, c=None):
+        """Lo que el modelo mira de una canción si sonara en ese momento: hora, día, racha, duración, artista, cómo le
+        fue a ella (también a esta hora), si le gusta, si es nueva y si sonó hace poco."""
+        c = c or self._contexto_salto()
+        clave, n = self._clave_archivo(archivo), self._numero
+        r = (self.memoria_musical.get("canciones") or {}).get(clave) or {}
+        art = r.get("artista_estimado") or self._metadatos_archivo(archivo)["artista_estimado"]
+        ar = {} if art == "desconocido" else ((self.memoria_musical.get("artistas") or {}).get(art) or {})
+        rep = n(r.get("reproducciones"))
+        b = self.bordes_de(archivo)
+        dur = n(b.get("dur")) if b else n(r.get("duracion"))
+        hora = c["hora"]
+        return prediccion.vector(
+            hora_sen=hora[0], hora_cos=hora[1], fin_de_semana=hora[2], racha=min(1.0, c["racha"] / 3),
+            duracion=math.log(dur / 210.0) if dur > 20 else 0.0,
+            artista=prediccion.tasa(ar.get("saltos"), ar.get("terminadas")) if ar else 0.0,
+            cancion=prediccion.tasa(r.get("saltos"), n(r.get("terminadas")) + n(r.get("saltos_tardios"))),
+            cancion_franja=prediccion.tasa_franja(r, c["franja"]), artista_franja=prediccion.tasa_franja(ar, c["franja"]),
+            conocida=min(1.0, math.log1p(rep) / 4), gusto=self.gusto_de(archivo),
+            reciente=min(1.0, c["recientes"][clave] / 2), nueva=1.0 if rep == 0 else 0.0)
+
+    def _foto_salto(self, archivo, tipo):
+        """Al empezar a sonar guarda lo que el modelo veía y lo que predijo. Al acabar devuelve esa foto para aprender de
+        ella (o la hace en ese momento si la canción empezó antes, por ejemplo al restaurarla). None si no toca."""
+        clave = self._clave_archivo(archivo)
+        if tipo != "reproduccion" and tipo not in prediccion.OBJETIVOS:
+            return None
+        foto = None if tipo == "reproduccion" else self.__dict__.pop("_prevision_salto", None)
+        if not foto or foto.get("cancion") != clave:
+            c = self._contexto_salto()
+            x = self._entrada_salto(archivo, c)
+            foto = {"cancion": clave, "x": x, "p": prediccion.probabilidad(self._modelo_salto(), x), "franja": c["franja"]}
+        if tipo == "reproduccion":
+            self._prevision_salto = foto
+            return None
+        return foto
+
+    def _aprender_salto(self, foto, tipo, r, ar):
+        etiqueta = self.ETIQUETA_SALTO.get(tipo)
+        if etiqueta is not None:                         # antes de aprender: ¿lo había adivinado?
+            self._anotar_acierto("salto", foto["p"], etiqueta)
+        prediccion.aprender(self._modelo_salto(), foto["x"], tipo)
+        prediccion.anotar_franja(r, foto["franja"], tipo)
+        if isinstance(ar, dict) and r.get("artista_estimado", "desconocido") != "desconocido":
+            prediccion.anotar_franja(ar, foto["franja"], tipo)
+
+    def probabilidad_salto(self, archivo, momento=None):
+        """0 a 1: probabilidad de que usted salte esta canción si suena en ese momento (ahora, si no se dice)."""
+        with self._lock:
+            return prediccion.probabilidad(self._modelo_salto(), self._entrada_salto(archivo, self._contexto_salto(momento)))
+
+    def prediccion_actual(self):
+        """Para «¿la voy a saltar?»: {nombre, probabilidad, razones, pasos, acierto} de lo que suena, o None."""
+        actual = self.cancion_actual
+        if actual is None:
+            return None
+        with self._lock:
+            m, foto = self._modelo_salto(), self.__dict__.get("_prevision_salto")
+            if foto and foto.get("cancion") == self._clave_archivo(actual):
+                x, p = foto["x"], foto["p"]
+            else:
+                x = self._entrada_salto(actual)
+                p = prediccion.probabilidad(m, x)
+            return {"nombre": Path(actual).stem, "probabilidad": p, "razones": prediccion.razones(m, x, p >= .5),
+                    "pasos": int(m.get("pasos", 0)), "acierto": self.acierto_red("salto")}
+
+    def lista_segura(self, cantidad=10):
+        """Canciones que casi nunca saltaría AHORA, de la más segura a la menos: sin las de «no me gusta», las apartadas,
+        las que descansan, la que suena ni las que ya están en la cola; como mucho 2 por artista. Las que le gustan
+        entran aunque el modelo dude (un tercio de la lista es suyo si las tiene): no se quita nada. [(archivo, prob.)]"""
+        try:
+            cantidad = max(1, min(40, int(cantidad)))
+        except (TypeError, ValueError):
+            cantidad = 10
+        with self._lock:
+            c, m, ahora = self._contexto_salto(), self._modelo_salto(), time.time()
+            fichas = self.memoria_musical.get("canciones") or {}
+            fuera = {self._clave_archivo(x) for x in self.cola}
+            if self.cancion_actual is not None:
+                fuera.add(self._clave_archivo(self.cancion_actual))
+            candidatas = []
+            for p in list(self.canciones):
+                k = self._clave_archivo(p)
+                r = fichas.get(k) or {}
+                gusto = self.gusto_de(p)
+                if k in fuera or gusto < 0 or self.apartada(r) or self._numero(r.get("descanso_hasta")) > ahora:
+                    continue
+                prob = prediccion.probabilidad(m, self._entrada_salto(p, c))
+                art = r.get("artista_estimado") or self._metadatos_archivo(p)["artista_estimado"]
+                candidatas.append((prob - (.1 if gusto > 0 else 0) + random.uniform(0, .03), p, prob, art, gusto > 0))
+        candidatas.sort(key=lambda x: x[0])
+        elegidas, por_artista = [], Counter()
+
+        def tomar(fila):
+            if fila in elegidas or len(elegidas) >= cantidad:
+                return
+            if fila[3] != "desconocido" and por_artista[fila[3]] >= self.LISTA_SEGURA_POR_ARTISTA:
+                return
+            por_artista[fila[3]] += 1
+            elegidas.append(fila)
+
+        for fila in [f for f in candidatas if f[4]][:max(1, cantidad // 3)]:
+            tomar(fila)
+        for fila in candidatas:
+            tomar(fila)
+        elegidas.sort(key=lambda x: x[0])
+        return [(p, prob) for _, p, prob, _, _ in elegidas]
+
+    def audios_en_riesgo(self):
+        """Canciones de la biblioteca que pueden fallar al sonar, antes de que lo hagan: ya fallaron al reproducirse, o
+        ffmpeg no pudo leerlas enteras al analizarlas. [(nombre, motivo)]"""
+        with self._lock:
+            sonidos = self.memoria_musical.get("sonido") or {}
+            fichas = self.memoria_musical.get("canciones") or {}
+            salida = []
+            for p in list(self.canciones):
+                k = self._clave_archivo(p)
+                v = sonidos.get(k) if isinstance(sonidos.get(k), dict) else {}
+                b = v.get("bordes") if isinstance(v.get("bordes"), dict) else {}
+                errores = int(self._numero((fichas.get(k) or {}).get("errores")))
+                if errores:
+                    salida.append((p.stem, f"falló {errores} {'vez' if errores == 1 else 'veces'} al sonar"))
+                elif v.get("fallo") or b.get("fallo"):
+                    salida.append((p.stem, "no se pudo leer entera al analizarla"))
+        return salida
+
     def fundir_salida(self, duracion=None):
         """Desvanece la música hasta el silencio y espera a que acabe (se usa antes de cerrar por una purga)."""
         return self._fundir_salida(duracion)
@@ -693,7 +1368,7 @@ class Reproductor:
             if self.pausado or not self.reproduciendo or not pygame.mixer.music.get_busy():
                 return True
             if duracion <= 0:
-                pygame.mixer.music.set_volume(0.0)
+                self._poner_volumen(0.0)
                 return True
             # FadeController realiza la transición de volumen.
             self.fade_controller.fade_out(duracion)
@@ -702,19 +1377,225 @@ class Reproductor:
             while time.monotonic() < limite:
                 if not pygame.mixer.get_init():
                     return False
-                if pygame.mixer.music.get_volume() <= 0.005:
+                if self._leer_volumen() <= 0.005:
                     break
                 time.sleep(0.02)
-            pygame.mixer.music.set_volume(0.0)
+            self._poner_volumen(0.0)
             return True
         except Exception as e:
             print(f"[ AUDIO ] Error en fade-out: {e}")
             try:
                 if pygame.mixer.get_init():
-                    pygame.mixer.music.set_volume(0.0)
+                    self._poner_volumen(0.0)
             except Exception:
                 pass
             return False
+    # ------------------------------------------------ nivelado, silencios y mezcla entre canciones (crossfade)
+    def _poner_volumen(self, v):
+        """Volumen que usted elige → mezclador, con el nivelado de la canción que suena encima."""
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            v = 0.0
+        pygame.mixer.music.set_volume(max(0.0, min(1.0, v * (self._ganancia or 1.0))))
+    def _leer_volumen(self):
+        try:
+            return float(pygame.mixer.music.get_volume() or 0.0) / (self._ganancia or 1.0)
+        except (TypeError, ValueError, pygame.error):
+            return 0.0
+    def bordes_de(self, archivo):
+        """Sonoridad y silencios medidos de una canción, o None si aún no se midieron."""
+        if archivo is None:
+            return None
+        v = (self.memoria_musical.get("sonido") or {}).get(self._clave_archivo(archivo))
+        b = v.get("bordes") if isinstance(v, dict) else None
+        return b if isinstance(b, dict) and b.get("vb") == sonido.VERSION_BORDES and b.get("dur") else None
+    REFERENCIA_SONORIDAD = {"lufs": -11.0, "media": -16.0}       # hasta tener 5 canciones medidas
+    def _referencia_sonoridad(self, medida):
+        """La sonoridad típica de SU biblioteca (la mediana): la canción típica no cambia; solo las que se salen."""
+        hechas = self.memoria_musical.get("sonido") or {}
+        valores = sorted(float(v["bordes"]["lufs"]) for v in hechas.values() if isinstance(v, dict)
+                         and isinstance(v.get("bordes"), dict) and v["bordes"].get("medida") == medida
+                         and v["bordes"].get("lufs") is not None)
+        if len(valores) < 5:
+            return self.REFERENCIA_SONORIDAD.get(medida)
+        return valores[len(valores) // 2]
+    def _ganancia_de(self, archivo):
+        if not getattr(configuracion, "REPRODUCTOR_NIVELAR", True):
+            return 1.0
+        b = self.bordes_de(archivo)
+        if not b or b.get("lufs") is None:
+            return 1.0
+        return sonido.ganancia(b["lufs"], self._referencia_sonoridad(b.get("medida")))
+    def ganancia_actual(self):
+        """Factor de nivelado de lo que suena (1 = tal cual). Para mostrar o probar."""
+        return self._ganancia
+    def _bordes_al_empezar(self, archivo):
+        """Si la canción que empieza aún no está medida, se mide ya en segundo plano y el nivelado entra suave al llegar."""
+        if self.bordes_de(archivo) is not None or not self._ruta_ffmpeg():
+            return
+        if not getattr(configuracion, "REPRODUCTOR_ANALIZAR_SONIDO", True):
+            return
+        def medir():
+            b = sonido.bordes(archivo, self._ffmpeg)
+            with self._lock:
+                entrada = self.memoria_musical.setdefault("sonido", {}).setdefault(self._clave_archivo(archivo), {})
+                entrada["bordes"] = b or {"fallo": True, "t": int(time.time())}
+                if not b or self.cerrado or self.cancion_actual != archivo:
+                    return
+                nueva = self._ganancia_de(archivo)
+                if abs(nueva - self._ganancia) < 0.02:
+                    return
+                self._ganancia = nueva                    # lo que suena no salta: _leer_volumen lo ve distinto y
+                if self.pausado or not self.reproduciendo:  # el fundido lo lleva a su sitio poco a poco
+                    return
+            self._fundido_volumen(self.volumen, 1.5)
+            self.guardar_memoria_musical()
+        threading.Thread(target=medir, daemon=True, name="MILLER-BordesCancion").start()
+    def _inicio_de(self, archivo):
+        """Desde dónde empezar: después del silencio del principio, si lo hay."""
+        if not getattr(configuracion, "REPRODUCTOR_SALTAR_SILENCIOS", True):
+            return 0.0
+        b = self.bordes_de(archivo)
+        inicio = float(b.get("inicio") or 0) if b else 0.0
+        return inicio if inicio >= 0.5 else 0.0
+    def _fin_efectivo(self):
+        """Dónde acaba de verdad la canción que suena (sin el silencio final), o None si no está medida."""
+        b = self.bordes_de(self.cancion_actual)
+        if not b:
+            return None
+        if getattr(configuracion, "REPRODUCTOR_SALTAR_SILENCIOS", True):
+            return float(b.get("fin") or b["dur"])
+        return float(b["dur"])
+    def _crossfade(self, manual=False):
+        nombre, defecto = ("REPRODUCTOR_CROSSFADE_MANUAL_S", 2.5) if manual else ("REPRODUCTOR_CROSSFADE_S", 5.0)
+        try:
+            return max(0.0, float(getattr(configuracion, nombre, defecto)))
+        except (TypeError, ValueError):
+            return 0.0
+    def _formato_mezclador(self):
+        """(frecuencia, canales, flotante) del mezclador, o None si no se puede mezclar."""
+        try:
+            frecuencia, tamano, canales = tuple(pygame.mixer.get_init())[:3]
+        except Exception:
+            return None
+        if tamano not in (-16, 16, 32, -32) or not frecuencia or not canales:
+            return None
+        return int(frecuencia), int(canales), abs(tamano) == 32
+    def _canal_de_salida(self):
+        """Un canal del mezclador reservado para la canción que se va (la voz y las alarmas usan los demás)."""
+        if self._canal_salida is None:
+            if pygame.mixer.get_num_channels() < 2:
+                pygame.mixer.set_num_channels(8)
+            pygame.mixer.set_reserved(1)
+            self._canal_salida = pygame.mixer.Channel(0)
+        return self._canal_salida
+    def _parar_salida(self, fundido=0.0):
+        canal = self._canal_salida
+        if canal is None:
+            return
+        try:
+            if fundido > 0:
+                canal.fadeout(int(fundido * 1000))
+            else:
+                canal.stop()
+        except Exception:
+            pass
+    def mezclando(self):
+        """True mientras el final de la canción anterior aún suena debajo de la nueva."""
+        try:
+            return bool(self._canal_salida is not None and self._canal_salida.get_busy())
+        except Exception:
+            return False
+    def _preparar_salida(self, archivo, fuente, desde, segundos):
+        """Antes del final, en segundo plano: decodifica el último tramo para que la mezcla empiece sin esperar."""
+        if self._preparando_salida == archivo or (self._salida and self._salida[0] == archivo):
+            return
+        formato = self._formato_mezclador()
+        if formato is None or not self._ruta_ffmpeg():
+            return
+        self._preparando_salida = archivo
+        def tarea():
+            datos = sonido.cola_de_salida(fuente, self._ffmpeg, desde, segundos, *formato)
+            with self._lock:
+                if self._preparando_salida != archivo:
+                    return
+                self._preparando_salida = None
+                if datos and self.cancion_actual == archivo:
+                    self._salida = (archivo, desde, datos, formato)
+        threading.Thread(target=tarea, daemon=True, name="MILLER-Mezcla").start()
+    def _soltar_en_salida(self, manual):
+        """La canción que suena pasa al canal de salida y se apaga sola mientras entra la siguiente.
+        Devuelve los segundos de mezcla (0 si no se pudo: entonces se usa el fundido de antes)."""
+        segundos = self._crossfade(manual)
+        actual = self.cancion_actual
+        fuente = self.fuente_actual or actual
+        formato = self._formato_mezclador()
+        if segundos <= 0 or actual is None or formato is None or not self._ruta_ffmpeg():
+            return 0.0
+        frecuencia, canales, flotante = formato
+        cuadro = canales * (4 if flotante else 2)
+        self.fade_controller.cancelar()
+        pos = self._calcular_tiempo_actual()
+        preparada, self._salida, self._preparando_salida = self._salida, None, None
+        if (preparada and preparada[0] == actual and preparada[3] == formato
+                and preparada[1] - 0.5 <= pos <= preparada[1] + segundos * 0.6):
+            desde, datos = preparada[1], preparada[2]
+        else:
+            fin = self._fin_efectivo() or self.duracion_segundos()
+            if fin:
+                segundos = min(segundos, fin - pos - 0.35)
+            if segundos < 0.5:
+                return 0.0
+            desde = pos + 0.35                              # lo que tarda ffmpeg: la mezcla empieza justo ahí
+            datos = sonido.cola_de_salida(fuente, self._ffmpeg, desde, segundos, frecuencia, canales, flotante)
+        if not datos:
+            return 0.0
+        pos = self._calcular_tiempo_actual()
+        if pos < desde:
+            time.sleep(min(1.0, desde - pos))
+        else:
+            datos = datos[int((pos - desde) * frecuencia) * cuadro:]
+        restante = len(datos) / cuadro / frecuencia
+        if restante < 0.4:
+            return 0.0
+        try:
+            tramo = pygame.mixer.Sound(buffer=datos)
+            canal = self._canal_de_salida()
+            canal.set_volume(max(0.0, min(1.0, float(pygame.mixer.music.get_volume() or 0.0))))
+            canal.play(tramo)
+            pygame.mixer.music.stop()
+            canal.fadeout(int(restante * 1000))
+        except Exception as e:
+            print(f"[ AUDIO ] Mezcla no disponible: {e}")
+            self._parar_salida()
+            return 0.0
+        return round(restante, 2)
+    def _vigilar_final(self):
+        """Cerca del final: prepara la mezcla y, al llegar el momento, pasa a la siguiente sin esperar el silencio."""
+        actual = self.cancion_actual
+        if actual is None or self._anticipado == actual or self._procesando_fin:
+            return
+        if self._inicio_monotono is not None and time.monotonic() - self._inicio_monotono < 2.0:
+            return
+        fin = self._fin_efectivo()
+        if fin is None:
+            return
+        pos = self._calcular_tiempo_actual()
+        mezcla = self._crossfade()
+        if fin < mezcla * 3:                                 # tema muy corto: sin mezcla
+            mezcla = 0.0
+        if mezcla > 0 and self._formato_mezclador() is not None and self._ruta_ffmpeg():
+            if fin - mezcla - 4 <= pos < fin - mezcla:
+                self._preparar_salida(actual, self.fuente_actual or actual, fin - mezcla, mezcla)
+            elif pos >= fin - mezcla:
+                self._anticipado = actual
+                self._manejar_fin_cancion(anticipado=True)
+            return
+        b = self.bordes_de(actual)
+        if b and fin < float(b["dur"]) - 0.5 and pos >= fin + 0.2:   # sin mezcla: no esperar el silencio final
+            self._anticipado = actual
+            self._manejar_fin_cancion(anticipado=True)
     def _reproducir_archivo(self, archivo, registrar_historial=True):
         if archivo is None:
             return False
@@ -725,41 +1606,72 @@ class Reproductor:
         with self._lock:
             anterior = self.cancion_actual
             estaba_sonando = bool(anterior is not None and self.reproduciendo and not self.pausado)
+            seguida = anterior is not None and Path(anterior) != archivo and (
+                estaba_sonando or time.monotonic() - getattr(self, "_ultimo_fin", -1e9) < 120)
+            previa = (self._clave_archivo(anterior), self.artista_de(anterior)) if seguida else None
             # Registrar el salto antes de modificar la pista actual.
-            if anterior is not None and self.reproduciendo and anterior != archivo:
+            if anterior is not None and self.reproduciendo and anterior != archivo and not self._fin_natural:
                 self._registrar_fin_actual("salto")
             try:
-                # NO cancelar el controlador antes del fade-out.
-                if estaba_sonando:
-                    self._fundir_salida(self.DURACION_FADE_OUT)
+                fuente = self._fuente_al_empezar(archivo)      # mientras, la anterior sigue sonando
+                mezcla = 0.0
+                if estaba_sonando:                       # la anterior se mezcla con esta; si no se puede, fundido
+                    mezcla = self._soltar_en_salida(manual=not self._fin_natural)
+                    if not mezcla:                       # si ya solo quedaba el silencio final, no se espera
+                        fin = self._fin_efectivo()
+                        callada = self._fin_natural and fin is not None and self._calcular_tiempo_actual() >= fin
+                        self._fundir_salida(0.1 if callada else self.DURACION_FADE_OUT if self._fin_natural
+                                            else self.DURACION_FADE_OUT_ORDEN)
                 else:
                     self.fade_controller.cancelar()
                 pygame.mixer.music.stop()
-                fuente = self._fuente_al_empezar(archivo)
                 pygame.mixer.music.load(str(fuente))
                 self.fuente_actual = fuente
-                pygame.mixer.music.set_volume(0.0)
+                self._ganancia = self._ganancia_de(archivo)
+                self._salida, self._preparando_salida, self._anticipado = None, None, None
+                self._poner_volumen(0.0)
+                inicio = self._inicio_de(archivo)
                 pygame.mixer.music.play()
+                if inicio:                               # el silencio del principio no se espera
+                    try:
+                        pygame.mixer.music.set_pos(inicio)
+                    except (pygame.error, AttributeError, TypeError):
+                        try:
+                            pygame.mixer.music.stop()
+                            pygame.mixer.music.play(start=inicio)
+                        except (pygame.error, TypeError):
+                            pygame.mixer.music.play()
+                            inicio = 0.0
                 self.cancion_actual = archivo
+                self._transicion = previa              # de qué canción venimos: su final enseña si esta va bien detrás
                 self._preparar_siguiente()
                 self._medir_nivel(archivo)
+                self.duracion_segundos()               # que la duración esté lista para juzgar un salto
                 try:
                     self.indice_actual = self.canciones.index(archivo)
                 except ValueError:
                     self.indice_actual = -1
                 self.reproduciendo, self.pausado = True, False
-                self.tiempo_inicio, self.tiempo_acumulado = time.time(), 0
+                self.tiempo_inicio, self.tiempo_acumulado = time.time(), inicio
                 self._inicio_monotono = time.monotonic()
+                self._bordes_al_empezar(archivo)
                 if registrar_historial:
                     self._agregar_historial(archivo)
                 self._registrar_evento("reproduccion", archivo, 0)
-                # El fundido de entrada comienza desde volumen cero.
-                self.fade_controller.fade_in(self.volumen, self.DURACION_FADE_IN)
+                # El fundido de entrada comienza desde volumen cero. Con mezcla dura lo mismo que ella y va en segundo
+                # plano: la anterior ya se apaga sola en su canal y las órdenes no tienen que esperar.
+                # Siempre en segundo plano: la orden responde ya y el volumen sube mientras MILLER habla.
+                self._fundido_volumen(self.volumen, mezcla or self.DURACION_FADE_IN)
                 self.guardar_memoria_musical()
-                print(f"[ AUDIO ] ▶ Reproduciendo: {archivo.name}")
+                print(f"[ AUDIO ] ▶ Reproduciendo: {archivo.name}" + (f" (mezcla {mezcla:.1f} s)" if mezcla else ""))
                 return True
             except Exception as e:
                 print(f"[ AUDIO ] Error reproduciendo {archivo.name}: {e}")
+                try:                                     # cuenta para avisar de audios en riesgo
+                    ficha = self._registro_cancion(archivo)
+                    ficha["errores"] = int(self._numero(ficha.get("errores"))) + 1
+                except Exception:
+                    pass
                 self.reproduciendo = self.pausado = False
                 self.tiempo_inicio, self.tiempo_acumulado = None, 0
                 return False
@@ -777,6 +1689,7 @@ class Reproductor:
                 if archivo is None:
                     print(f"[ AUDIO ] No encontré: {nombre}")
                     return False
+                self.motivo = None                       # la pidió usted
                 return self._reproducir_archivo(archivo)
             # La reproducción automática utiliza el mismo flujo que "siguiente":
             return self.siguiente()
@@ -800,10 +1713,11 @@ class Reproductor:
                 return False
             try:
                 self.tiempo_acumulado = self._calcular_tiempo_actual()
-                # Primero termina el fundido; después se pausa el canal en silencio.
-                self._fundir_salida(self.DURACION_FADE_OUT)
+                # Primero termina el fundido (corto: es una orden suya); después se pausa el canal en silencio.
+                self._parar_salida(self.DURACION_FADE_OUT_ORDEN)
+                self._fundir_salida(self.DURACION_FADE_OUT_ORDEN)
                 self.fade_controller.cancelar()
-                pygame.mixer.music.set_volume(0.0)
+                self._poner_volumen(0.0)
                 pygame.mixer.music.pause()
                 self.tiempo_inicio, self.pausado = None, True
                 self.guardar_memoria_musical()
@@ -818,10 +1732,10 @@ class Reproductor:
                 return False
             try:
                 self.fade_controller.cancelar()
-                pygame.mixer.music.set_volume(0.0)
+                self._poner_volumen(0.0)
                 pygame.mixer.music.unpause()
                 self.tiempo_inicio, self.pausado = time.time(), False
-                self.fade_controller.fade_in(self.volumen, self.DURACION_FADE_IN)
+                self._fundido_volumen(self.volumen, self.DURACION_FADE_IN)
                 self.guardar_memoria_musical()
                 print("[ AUDIO ] ▶ Continuando.")
                 return True
@@ -835,10 +1749,11 @@ class Reproductor:
             try:
                 if self.reproduciendo and not self.pausado:
                     self._registrar_fin_actual("interrupcion")
-                    self._fundir_salida(self.DURACION_FADE_OUT)
+                    self._parar_salida(self.DURACION_FADE_OUT_ORDEN)
+                    self._fundir_salida(self.DURACION_FADE_OUT_ORDEN)
                 self.fade_controller.cancelar()
                 pygame.mixer.music.stop()
-                pygame.mixer.music.set_volume(self.volumen)
+                self._poner_volumen(self.volumen)
                 self.reproduciendo = self.pausado = False
                 self.tiempo_inicio, self.tiempo_acumulado = None, 0
                 self.guardar_memoria_musical()
@@ -865,6 +1780,7 @@ class Reproductor:
                     continue
                 intentadas.add(clave)
                 if pista.is_file() and pista.suffix.lower() in self.EXTENSIONES_AUDIO:
+                    self.motivo = {"cancion": clave, "razones": ["estaba en su cola"]}
                     if self._reproducir_archivo(pista):
                         self.guardar_memoria_musical()
                         return True
@@ -875,6 +1791,7 @@ class Reproductor:
                 clave = self._clave_archivo(pista)
                 if clave not in intentadas and pista.is_file():
                     intentadas.add(clave)
+                    self.motivo = {"cancion": clave, "razones": ["está activado el modo repetir"]}
                     if self._reproducir_archivo(pista):
                         self.guardar_memoria_musical()
                         return True
@@ -900,9 +1817,13 @@ class Reproductor:
                     posiciones = {self._clave_archivo(p): i for i, p in enumerate(orden)}
                     disponibles.sort(key=lambda p: posiciones.get(self._clave_archivo(p), len(orden)))
             # 4. Si falla una pista, probar la siguiente alternativa.
+            elegida = (getattr(self, "motivo", None) or {}).get("cancion") if self.modo_aleatorio else None
             for pista in disponibles:
                 if self.cerrado or not self.inicializado:
                     return False
+                if self._clave_archivo(pista) != elegida:
+                    self.motivo = {"cancion": self._clave_archivo(pista),
+                                   "razones": ["la elegí al azar" if self.modo_aleatorio else "sigue en el orden de su biblioteca"]}
                 if self._reproducir_archivo(pista):
                     self.guardar_memoria_musical()
                     return True
@@ -914,7 +1835,7 @@ class Reproductor:
                 if pygame.mixer.get_init():
                     self.fade_controller.cancelar()
                     pygame.mixer.music.stop()
-                    pygame.mixer.music.set_volume(self.volumen)
+                    self._poner_volumen(self.volumen)
             except Exception as e:
                 print(f"[ AUDIO ] Error recuperando el motor: {e}")
             self.guardar_memoria_musical()
@@ -1030,11 +1951,6 @@ class Reproductor:
             self.guardar_memoria_musical()
         print(f"[ AUDIO ] 🔀 Aleatorio {'activado' if activo else 'desactivado'}.")
         return activo
-    def establecer_aleatorio(self, activo):
-        with self._lock:
-            self.modo_aleatorio = bool(activo)
-            self.guardar_memoria_musical()
-            return self.modo_aleatorio
     def alternar_repetir(self):
         with self._lock:
             self.modo_repetir = not self.modo_repetir
@@ -1042,11 +1958,63 @@ class Reproductor:
             self.guardar_memoria_musical()
         print(f"[ AUDIO ] 🔁 Repetición {'activada' if activo else 'desactivada'}.")
         return activo
-    def establecer_repetir(self, activo):
-        with self._lock:
-            self.modo_repetir = bool(activo)
+    def renombrar_cancion(self, vieja, nueva):
+        """Cambia el nombre de un archivo y lo lleva a la cola, el historial y lo aprendido de esa canción. False si está
+        sonando o el reproductor está ocupado (se intenta más tarde)."""
+        vieja, nueva = Path(vieja), Path(nueva)
+        if not self._lock.acquire(timeout=2):
+            return False
+        try:
+            k, n = self._clave_archivo(vieja), self._clave_archivo(nueva)
+            pendiente = getattr(self, "_pista_pendiente", None)
+            for usada in (self.cancion_actual, pendiente[0] if pendiente else None):
+                if usada and self._clave_archivo(usada) == k:
+                    return False
+            os.rename(vieja, nueva)
+            for lista in (self.cola, self.historial):
+                for i, p in enumerate(lista):
+                    if self._clave_archivo(p) == k:
+                        lista[i] = type(p)(nueva)
+            m = self.memoria_musical
+            canciones = m.get("canciones") or {}
+            if k in canciones:
+                r = canciones.pop(k)
+                antes, despues = r.get("artista_estimado"), self._metadatos_archivo(nueva)["artista_estimado"]
+                r["nombre"], r["artista_estimado"] = nueva.name, despues
+                if n in canciones:                         # ya había ficha con ese nombre: se suman, no se pisa
+                    self._sumar_registro(canciones[n], r)
+                else:
+                    canciones[n] = r
+                self._mover_artista(antes, despues, r)
+            sonidos = m.get("sonido") or {}
+            if k in sonidos:
+                sonidos.setdefault(n, sonidos.pop(k))      # el sonido es el mismo: no hace falta analizarla otra vez
+            for r in m.get("recientes") or []:
+                if isinstance(r, dict) and r.get("ruta") == k:
+                    r["ruta"], r["nombre"] = n, nueva.name
+            for dia in (m.get("diario") or {}).values():
+                oidas = dia.get("canciones") if isinstance(dia, dict) else None
+                for forma, otra in ((vieja.name, nueva.name), (vieja.stem, nueva.stem)):
+                    if isinstance(oidas, dict) and forma in oidas:
+                        oidas[otra] = oidas.pop(forma) + oidas.get(otra, 0)
             self.guardar_memoria_musical()
-            return self.modo_repetir
+            return True
+        finally:
+            self._lock.release()
+    def _mover_artista(self, antes, despues, r):
+        """Al corregirse el nombre puede cambiar el artista: sus escuchas pasan al artista correcto."""
+        if not antes or antes == despues:
+            return
+        artistas = self.memoria_musical.setdefault("artistas", {})
+        viejo = artistas.get(antes)
+        nuevo = artistas.setdefault(despues, {"reproducciones": 0, "terminadas": 0, "saltos": 0, "puntuacion": 0})
+        for campo in ("reproducciones", "terminadas", "saltos"):
+            n = int(self._numero(r.get(campo)))
+            nuevo[campo] = int(nuevo.get(campo, 0)) + n
+            if viejo is not None:
+                viejo[campo] = max(0, int(viejo.get(campo, 0)) - n)
+        if viejo is not None and not any(viejo.get(c) for c in ("reproducciones", "terminadas", "saltos")):
+            artistas.pop(antes, None)
     def _agregar_historial(self, archivo):
         if archivo is None:
             return
@@ -1083,17 +2051,17 @@ class Reproductor:
             try:
                 if self.inicializado and not self.cerrado:
                     if v == 0.0 and self.reproduciendo and not self.pausado:
-                        self._fundir_salida(self.DURACION_FADE_OUT)
+                        self._fundir_salida(self.DURACION_FADE_OUT_ORDEN)
                     elif v > 0.0 and self.reproduciendo and not self.pausado and anterior == 0.0:
                         self.fade_controller.cancelar()
-                        pygame.mixer.music.set_volume(0.0)
+                        self._poner_volumen(0.0)
                         self._fundido_volumen(v, self.DURACION_FADE_IN)
                     elif self.reproduciendo and not self.pausado:
                         # Subir / bajar: transición suave desde el nivel actual, nunca de golpe.
                         self._fundido_volumen(v, self.DURACION_FADE_VOLUMEN)
                     else:
                         self.fade_controller.cancelar()
-                        pygame.mixer.music.set_volume(v if not self.pausado else 0.0)
+                        self._poner_volumen(v if not self.pausado else 0.0)
                 return self.guardar_memoria_musical()
             except Exception as e:
                 print(f"[ AUDIO ] Error volumen: {e}")
@@ -1107,7 +2075,7 @@ class Reproductor:
             except Exception as e:
                 print(f"[ AUDIO ] Error en fundido de volumen: {e}")
                 try:
-                    pygame.mixer.music.set_volume(objetivo)
+                    self._poner_volumen(objetivo)
                 except Exception:
                     pass
         threading.Thread(target=tarea, daemon=True, name="MILLER-FundidoVolumen").start()
@@ -1120,11 +2088,6 @@ class Reproductor:
         with self._lock:
             objetivo = max(0.01, min(1.0, self._numero(getattr(self, "_volumen_antes_silencio", self.VOLUMEN_INICIAL), self.VOLUMEN_INICIAL)))
         return self.establecer_volumen(objetivo)
-    def establecer_volumen_porcentaje(self, porcentaje):
-        try:
-            return self.establecer_volumen(max(0, min(100, float(porcentaje))) / 100)
-        except (TypeError, ValueError):
-            return False
     def subir_volumen(self, cantidad=None):
         try:
             cantidad = self.INCREMENTO_VOLUMEN if cantidad is None else float(cantidad)
@@ -1137,16 +2100,6 @@ class Reproductor:
         except (TypeError, ValueError):
             return False
         return self.establecer_volumen(self.volumen - cantidad)
-    def subir_volumen_porcentaje(self, porcentaje=10):
-        try:
-            return self.establecer_volumen_porcentaje(self.obtener_volumen() + float(porcentaje))
-        except (TypeError, ValueError):
-            return False
-    def bajar_volumen_porcentaje(self, porcentaje=10):
-        try:
-            return self.establecer_volumen_porcentaje(self.obtener_volumen() - float(porcentaje))
-        except (TypeError, ValueError):
-            return False
     def obtener_volumen(self):
         with self._lock:
             return round(self.volumen * 100)
@@ -1184,13 +2137,13 @@ class Reproductor:
                     self._fundir_salida(0.08)
                 pygame.mixer.music.stop()
                 pygame.mixer.music.load(str(nueva))
-                pygame.mixer.music.set_volume(0.0)
+                self._poner_volumen(0.0)
                 pygame.mixer.music.play(start=posicion)
                 self.fuente_actual = nueva
                 self.tiempo_acumulado, self._inicio_monotono = posicion, time.monotonic()
                 self.tiempo_inicio = time.time() if sonando else None
                 if sonando:
-                    self.fade_controller.fade_in(self.volumen, 0.2)
+                    self._fundido_volumen(self.volumen, 0.2)
                 else:
                     pygame.mixer.music.pause()
                 print(f"[ AUDIO ] 🎚 Ecualizada: {Path(original).name}")
@@ -1257,6 +2210,7 @@ class Reproductor:
                     if self.inicializado and self.reproduciendo and not self.pausado and not pygame.mixer.music.get_busy():
                         self._manejar_fin_cancion()
                     elif self.reproduciendo and not self.pausado:
+                        self._vigilar_final()
                         self._guardar_estado_silencioso()
             except Exception as e:
                 print(f"[ AUDIO ] Error monitor: {e}")
@@ -1268,10 +2222,25 @@ class Reproductor:
         if ahora - self._ultimo_guardado_estado >= 15:          # menos escrituras a disco (firma y respaldo)
             self._ultimo_guardado_estado = ahora
             self.guardar_memoria_musical()
-    def _manejar_fin_cancion(self):
-        """Gestiona el fin de pista y mantiene la reproducción continua."""
+    def _manejar_fin_cancion(self, anticipado=False):
+        """Gestiona el fin de pista y mantiene la reproducción continua. anticipado: el final de verdad llegó antes que
+        el del archivo (silencio final o mezcla con la siguiente): pasa a la siguiente mientras esta aún suena."""
         with self._lock:
             if self.cerrado or not self.reproduciendo or self._procesando_fin:
+                return
+            if anticipado:
+                self._procesando_fin = True
+                try:
+                    print(f"[ AUDIO ] ✓ Terminó: {self.obtener_nombre_actual()}")
+                    self._registrar_fin_actual("terminada")
+                    self._fin_natural = True
+                    if not self.siguiente():
+                        print("[ AUDIO ] No se pudo reproducir la siguiente pista.")
+                except Exception as e:
+                    print(f"[ AUDIO ] Error gestionando fin de canción: {e}")
+                finally:
+                    self._fin_natural = False
+                    self._procesando_fin = False
                 return
             # No interpretar una carga reciente como un final real.
             if self._inicio_monotono is not None:
@@ -1281,8 +2250,8 @@ class Reproductor:
             try:
                 actual = self.cancion_actual
                 print(f"[ AUDIO ] ✓ Terminó: {self.obtener_nombre_actual()}")
-                # Registrar el final una sola vez.
-                if actual is not None:
+                # Registrar el final una sola vez (si ya se adelantó, no otra vez).
+                if actual is not None and self._anticipado != actual:
                     self._registrar_fin_actual("terminada")
                 self.reproduciendo = False
                 self.pausado = False
@@ -1316,6 +2285,8 @@ class Reproductor:
             if self.cerrado:
                 return
             print("[ AUDIO ] Guardando estado y cerrando reproductor...")
+            if getattr(self, "_parar_analisis", None) is not None:
+                self._parar_analisis.set()
             try:
                 if self.reproduciendo and not self.pausado:
                     self.tiempo_acumulado = self._calcular_tiempo_actual()
@@ -1349,6 +2320,7 @@ class Reproductor:
             print(f"[ AUDIO ] Error cerrando FadeController: {e}")
         try:
             if self.inicializado and pygame.mixer.get_init():
+                self._parar_salida()
                 pygame.mixer.music.stop()
                 pygame.mixer.quit()
         except Exception as e:
