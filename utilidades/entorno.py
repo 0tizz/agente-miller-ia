@@ -10,7 +10,33 @@ LIBRERIAS = {
     "pyaudio": ("PyAudio>=0.2.14", "micrófono", False),
     "yt_dlp": ("yt-dlp>=2025.1.1", "descarga de música", False),
     "piper": ("piper-tts==1.3.0", "voces neurales masculinas", False),
+    "numpy": ("numpy>=1.26", "filtro de ruido y medida rápida del oído", False),
+    "webrtcvad": ("webrtcvad-wheels>=2.0.14", "detector de voz (distingue voz de ruido y música)", False),
+    "onnxruntime": ("onnxruntime>=1.18", "comprensión por significado", False),
 }
+# Lo que no se instala con pip sino con el sistema (en Windows ya viene con Python).
+LIBRERIAS_SISTEMA = {
+    "tkinter": ("python3-tk", "la ventana de MILLER", True),
+}
+
+
+def _comando_sistema(paquete):
+    """Cómo se instala un paquete del sistema en este equipo."""
+    import shutil
+    if shutil.which("apt"):
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        return f"sudo apt install {paquete}   (si usa Python {version} de otro origen: python{version}-tk)"
+    if shutil.which("dnf"):
+        return f"sudo dnf install {paquete.replace('python3-tk', 'python3-tkinter')}"
+    if shutil.which("pacman"):
+        return "sudo pacman -S tk"
+    if shutil.which("brew"):
+        return "brew install python-tk"
+    return f"instale {paquete} con el gestor de paquetes de su sistema"
+
+
+def faltan_del_sistema():
+    return {m: datos for m, datos in LIBRERIAS_SISTEMA.items() if importlib.util.find_spec(m) is None}
 
 
 def faltantes():
@@ -32,7 +58,14 @@ def comprobar(imprimir=True):
             paquetes = " ".join(f'"{p}"' for p, _, _ in falta.values())
             print(f"[ENTORNO] Instale con:  {sys.executable} -m pip install {paquetes}")
             print("[ENTORNO] O todo de una vez:  python -m pip install -r requirements.txt")
-    return not any(imprescindible for _, _, imprescindible in falta.values()) and sys.version_info >= (3, 10)
+    sistema = faltan_del_sistema()
+    if imprimir:
+        for modulo, (paquete, uso, _) in sistema.items():
+            print(f"[ENTORNO] Falta {modulo} ({uso}). Instálelo con:  {_comando_sistema(paquete)}")
+        if sys.version_info < (3, 10):
+            print(f"[ENTORNO] MILLER necesita Python 3.10 o más nuevo (tiene {sys.version.split()[0]}).")
+    imprescindibles = [d for d in falta.values() if d[2]] + [d for d in sistema.values() if d[2]]
+    return not imprescindibles and sys.version_info >= (3, 10)
 
 
 if __name__ == "__main__":

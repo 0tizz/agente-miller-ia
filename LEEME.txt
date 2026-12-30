@@ -1,7 +1,13 @@
-MILLER v0.1 · Asistente personal de IA local (Windows, Python 3.13)
+MILLER v0.1 · Asistente personal de IA local (Windows y Linux, Python 3.10 a 3.13)
 =====================================================================
 
-INSTALAR
+INSTALAR EN LINUX (Ubuntu, Debian, Mint…): un solo paso
+     ./instalar_linux.sh      instala python3-tk, portaudio19-dev, ffmpeg y xclip con apt, crea el entorno .venv,
+                              las librerías y los modelos. Después, para abrir MILLER:  ./iniciar_linux.sh
+     Sin apt: instale esos cuatro con su sistema y siga los pasos de abajo dentro de un entorno (python3 -m venv .venv).
+     FFmpeg en Linux viene del sistema: INSTALACIÓN no descarga el de Windows.
+
+INSTALAR EN WINDOWS
   1. Python 3.13 de 64 bits (python.org). PyAudio todavía no tiene instalador para 3.14.
   2. En esta carpeta:   python -m pip install -r requirements.txt
   3. Modelos en modelos/ (no van en el repositorio por su tamaño). Se bajan solos con:
@@ -10,7 +16,7 @@ INSTALAR
        modelos/voz/vosk-model-small-es-0.42      (reconocimiento de voz: modelo básico, de respaldo)
        modelos/voz/vosk-model-es-0.42            (reconocimiento de voz: modelo GRANDE, opcional; si está y
                                                   funciona se usa; si falta o falla, MILLER usa el básico)
-       modelos/ffmpeg-master-gpl/bin/ffmpeg.exe  (reparar, medir y descargar música)
+       modelos/ffmpeg-master-gpl/bin/ffmpeg.exe  (reparar, medir y descargar música; solo Windows)
        modelos/voces/es_ES-davefx-medium/        (voz masculina española)
        modelos/significado/                      (entender órdenes dichas de otra forma; opcional, 135 MB)
      La sección INSTALACIÓN de la página PERFIL hace lo mismo. Verde = instalado, rojo = falta.
@@ -20,7 +26,7 @@ INSTALAR
                              Si copia bien, el botón desaparece.
        ELEGIR CARPETA…       igual, pero desde una carpeta que usted escoja.
        INSTALAR LO QUE FALTA solo se activa si falta algo; descarga lo que no esté en el equipo.
-  4. Comprobar:  python utilidades/entorno.py
+  4. Comprobar:  python utilidades/entorno.py   (dice qué falta y el comando exacto para instalarlo)
   5. Música: ponga sus canciones en audios/ (no se incluyen en el repositorio).
 
 EJEMPLOS: CÓMO EJECUTAR UN COMANDO

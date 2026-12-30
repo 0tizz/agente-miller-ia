@@ -146,6 +146,11 @@ def descargar_modelo(clave, avisar=print, progreso=_sin_progreso):
     if m["prueba"]():
         avisar(f"{m['nombre']}: ya instalado.")
         return True
+    if clave == "ffmpeg" and not plataforma.ES_WINDOWS:
+        # El FFmpeg descargable es el de Windows: en Linux y macOS se instala con el sistema.
+        avisar("FFmpeg: instálelo con el sistema  →  " + ("brew install ffmpeg" if plataforma.ES_MAC
+                                                         else "sudo apt install ffmpeg"))
+        return False
     urls = [u for u, _h in m["archivos"].values()] if "archivos" in m else [m["url"]]
     if not all(seguridad.url_segura(u, m["dominios"]) for u in urls):
         avisar("Descarga bloqueada por seguridad.")

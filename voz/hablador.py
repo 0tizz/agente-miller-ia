@@ -1,5 +1,10 @@
 """MILLER · Síntesis de voz: voz neural masculina (Piper, modelos/voces) y SAPI5 de respaldo."""
 import threading
+
+from utilidades import plataforma
+
+# La voz de respaldo de cada sistema: SAPI en Windows, NSSpeech en macOS y espeak en Linux.
+_MOTOR_SISTEMA = "sapi5" if plataforma.ES_WINDOWS else "nsss" if plataforma.ES_MAC else "espeak"
 try:
     import pyttsx3
 except Exception:                          # sin pyttsx3: solo voz neural
@@ -78,7 +83,7 @@ class Hablador:
             self.disponible = False
             return False
         try:
-            motor = pyttsx3.init(driverName="sapi5")
+            motor = pyttsx3.init(driverName=_MOTOR_SISTEMA)
             self.disponible = True
             self.obtener_voz_espanol(motor)
             motor.stop()
@@ -120,7 +125,7 @@ class Hablador:
     def crear_motor(self):
         """Crea un nuevo motor SAPI5 con velocidad, volumen y voz."""
         try:
-            motor = pyttsx3.init(driverName="sapi5")
+            motor = pyttsx3.init(driverName=_MOTOR_SISTEMA)
             motor.setProperty("rate", self.velocidad)
             motor.setProperty("volume", self.volumen_actual())
             voz = self.obtener_voz_espanol(motor)
